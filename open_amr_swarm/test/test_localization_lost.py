@@ -76,6 +76,7 @@ def agent(tmp_path):
     a.publish_state = lambda: a.states.append(a.status)
     a.odom_pose = lambda: None
     a.synced = True
+    a.loc_scope = 'always'      # the tests below exercise the stop itself; the scope tests at the end set 'recovery'
     yield a
     a.destroy_node()
     rclpy.shutdown()
@@ -152,3 +153,43 @@ def test_an_initialpose_jump_is_not_a_lost_pose(agent):
         a.t += 0.2
         a.check_localization(a.t, (2.5, 0.0, 0.0), (3.4, -0.2, 0.0))
     assert a.loc_lost is None and a.phase == 'driving'
+
+
+# ------------------------------------------------------------------ scope (c71_real, 2026-12-11)
+def test_default_scope_is_recovery(agent):
+    assert agent.get_parameter('loc_watch_scope').value == 'recovery'
+
+
+def test_c71_real_correction_in_normal_driving_keeps_the_pose_and_the_task(agent):
+    """amr_3 in c71_real: AMCL corrected 1.00 m within 20 s while driving an aisle with wheel odometry; its corrected
+    pose matched the truth within 2 cm. Outside a recovery that is a correction, not a lost pose."""
+    a = agent
+    a.loc_scope = 'recovery'
+    driving(a)
+    drift(a, 1.5)
+    assert a.loc_lost is None and a.phase == 'driving' and a.task is not None
+    assert not any(isinstance(m, Claim) and m.action == Claim.RELEASE for m in a.sent)
+
+
+def test_b5r3_drift_during_a_recovery_still_stops(agent):
+    a = agent
+    a.loc_scope = 'recovery'
+    driving(a)
+    a.loc_scope_until = math.inf                      # what start_recovery sets
+    drift(a, 3.0)
+    assert a.loc_lost is not None and a.phase == 'lost' and a.status == RobotState.STUCK
+
+
+def test_drift_within_the_window_after_a_recovery_stops_and_after_it_does_not(agent):
+    a = agent
+    a.loc_scope = 'recovery'
+    driving(a)
+    a.loc_scope_until = math.inf
+    a.cancel_recovery()                               # the recovery ends now: the scope runs loc_window_s longer
+    assert a.loc_scope_until == pytest.approx(a.t + 20.0)
+    drift(a, 3.0, seconds=10.0)                      # inside the window
+    assert a.loc_lost is not None
+    a.loc_lost, a.phase = None, 'driving'
+    a.loc_watch.reset()
+    drift(a, 3.0, seconds=10.0, t0=a.t + 30.0)       # well after it
+    assert a.loc_lost is None
