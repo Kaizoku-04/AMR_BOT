@@ -104,7 +104,7 @@ def spawn(context):
                             parameters=[{'mode': lc('mode'), 'graph_nodes': nodes, 'graph': graph,
                                          'duration_s': float(lc('duration_s')),
                                          'open_tasks': int(lc('open_tasks') or n + 2), 'out_dir': lc('out_dir'),
-                                         'use_sim_time': True}]))
+                                         'seed': int(lc('seed')), 'use_sim_time': True}]))
     return actions
 
 
@@ -117,6 +117,8 @@ def generate_launch_description():
         DeclareLaunchArgument('duration_s', default_value='0', description='sim seconds, 0 = run forever'),
         DeclareLaunchArgument('open_tasks', default_value='', description='default robots + 2: nobody idles for lack of work'),
         DeclareLaunchArgument('out_dir', default_value='/tmp/swarm_metrics'),
+        DeclareLaunchArgument('seed', default_value='7',
+                              description="mission_generator's random seed (the mock sizing sweep's seed; 7 = its default)"),
         DeclareLaunchArgument('wms', default_value='mission_generator',
                               description='mission_generator | open_amr_wms (ADR-042; metrics in its [wms] lines every 10 s)'),
         DeclareLaunchArgument('battery', default_value='true', description='simulated BMS per robot'),
