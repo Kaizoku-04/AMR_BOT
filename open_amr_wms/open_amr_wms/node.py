@@ -44,12 +44,11 @@ class WmsNode(Node):
                      '/wms/inventory': self.create_publisher(Inventory, '/wms/inventory', INV_QOS),
                      '/swarm/operator': self.create_publisher(OperatorCommand, '/swarm/operator', OPERATOR_QOS)}
         log = self.get_logger()
-        say = {'info': log.info, 'warn': log.warn, 'error': log.error}
         store = Store(db)
         self.orders = Orders(store, escalate_s=dp('escalate_s', 1800.0).value,
                              require_asn=dp('require_asn', False).value) if dp('orders', False).value else None
         self.wms = Wms(nodes, LaneGraph(gpath), publish=lambda t, m: self.pubs[t].publish(m), now=self.now,
-                       log=lambda lvl, text: say[lvl](text), store=store, source=self.orders, mode=dp('mode', 'mission').value,
+                       log=self.say, store=store, source=self.orders, mode=dp('mode', 'mission').value,
                        open_tasks=dp('open_tasks', 8).value, reoffer_s=dp('reoffer_s', 4.0).value,
                        peer_timeout_s=dp('peer_timeout_s', 3.0).value,
                        station_timeout_s=dp('station_timeout_s', 3.0).value, reconcile_s=dp('reconcile_s', 3.0).value,
@@ -87,6 +86,18 @@ class WmsNode(Node):
 
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def say(self, lvl, text):
+        """The core's log. One call site per severity: rclpy refuses a call site whose severity changes ("Logger
+        severity cannot be changed between calls"; c78_dir 2026-12-12: the first ERROR, a stranded-box alarm, killed the
+        WMS at t=381 when every level went through one lambda)."""
+        log = self.get_logger()
+        if lvl == 'error':
+            log.error(text)
+        elif lvl == 'warn':
+            log.warning(text)
+        else:
+            log.info(text)
 
 
 def main():
