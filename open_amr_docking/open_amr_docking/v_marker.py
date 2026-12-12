@@ -174,6 +174,14 @@ def detect(points, predicted, width, depth, roi=0.40, angle_tol_deg=6.0, line_to
     return (float(pose[0]), float(pose[1]), math.remainder(float(pose[2]), 2 * math.pi)), info
 
 
+def apply_dock_offset(pose, offset):
+    """Per-robot dock calibration (ADR-051): move a detected marker pose (x, y, yaw; x of the marker frame points into
+    the marker) `offset` metres back toward the robot along the marker's axis. `offset` is how far the robot stops past
+    the ideal pose toward the marker (positive = scanner reads long: +d on every range puts the apex d too far away)."""
+    x, y, yaw = pose
+    return (x - offset * math.cos(yaw), y - offset * math.sin(yaw), yaw)
+
+
 def template_scan(pose, width, depth, sensor=(0.0, 0.0), angle_min=-1.13, angle_max=1.13, step=math.radians(0.5),
                   face_half=0.25, noise=0.0, rng=None):
     """Synthetic scan of a V marker on a flat face (for tests): ray-cast from `sensor` against the two arms and the
