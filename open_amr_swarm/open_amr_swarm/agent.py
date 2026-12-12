@@ -514,6 +514,9 @@ class SwarmAgent(Node):
                 self.recoveries.pop(self.leg.target, None); self.recov_blocked.pop(self.leg.target, None)
                 self.leg_fail, self.status = 4, self.leg.drive_status
                 self.follow_state = GoalStatus.STATUS_ABORTED    # drive() starts the recovery at once
+            elif self.phase == 'dwelling' and self.docked and self.dock_bays and self.leg is not None and \
+                    self.leg.station and self.handshake and self.station_down(self.leg.target):
+                self.redock_for_operator(m)
             else:
                 self.get_logger().info(f'{self.rid}: operator acknowledged a fault; nothing to retry')
             return
@@ -526,6 +529,23 @@ class SwarmAgent(Node):
             self.get_logger().warn(f'{self.rid}: operator {m.issued_by or "?"} released {m.target}'
                                    f'{": " + m.reason if m.reason else ""} — its lanes and charger are free, '
                                    f'it no longer counts for quorum')
+
+    def redock_for_operator(self, m):
+        """ACK_FAULT for a robot docked at an arm bay whose arm is out of service (a safeguard stop that only clears when
+        the robot is somewhere else, c75_real 2026-12-12: docked 15.3 mm off, the arm held in the bay volume, the cell
+        STOPPED for the rest of the shift): as a person sends it away — back out of the bay and dock again from the
+        staging pose, the same path as an inaccurate dock. The robot waits empty for its carton (the station marked it
+        loaded when the arm started): the flag is cleared unless the deck sensor does read a carton, so its task can
+        be given back as for any empty robot at an arm that stays out of service."""
+        name = self.graph.name[self.route[-1]]
+        self.get_logger().warn(f'{self.rid}: operator {m.issued_by or "?"} sent me away from {name} (its arm is out of '
+                               f'service): backing out to dock again')
+        self.docked, self.dock_fails, self.control_fails = False, 0, 0
+        if self.leg.drive_status == RobotState.TO_PICK and not self.deck_load:
+            self.loaded = False
+        self.phase, self.status = 'driving', self.leg.drive_status
+        self.next_idx, self.last_node = len(self.route) - 1, self.route[-2]     # as while docking
+        self.back_out(name, 'operator sent it away')
 
     def operator_hold(self, m):
         """PAUSE / RESUME (target '' = whole fleet) and OUT_OF_SERVICE / IN_SERVICE (this robot only)."""
