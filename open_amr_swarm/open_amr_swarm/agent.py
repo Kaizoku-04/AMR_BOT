@@ -372,6 +372,13 @@ class SwarmAgent(Node):
         # or the agent's own bay relocalization) arrives. 0 = off.
         self.loc_watch = LocWatch(dp('loc_window_s', 20.0).value, dp('loc_jump_m', 1.0).value)
         self.loc_lost, self.loc_holdoff_until = None, 0.0
+        # Scope (c71_real, 2026-12-11): with wheel odometry a correct AMCL correction reached 1.00 m in normal driving
+        # (amr_3's corrected pose was its truth within 2 cm) and the robot stood STUCK for the rest of the shift. B5r3's
+        # lost pose happened during a recovery pinned on a rack (wheels slipping against a contact), so by default the
+        # watch stops the robot only during a recovery and loc_window_s after it ('recovery'); elsewhere a correction
+        # beyond loc_jump_m is logged and the pose kept. 'always' = the old behaviour.
+        self.loc_scope = dp('loc_watch_scope', 'recovery').value
+        self.loc_scope_until = 0.0
         self.create_subscription(PoseWithCovarianceStamped, 'initialpose', self.on_initialpose, 10)
         self.recoveries, self.recov_t0 = {}, None                    # leg target node -> recoveries used
         self.recov_blocked = {}                                      # leg target node -> its last recovery was blocked
@@ -925,7 +932,12 @@ class SwarmAgent(Node):
             self.loc_watch.reset()
             return
         d = self.loc_watch.update(t, map_odom, odom_base)
-        if self.loc_watch.lost(d):
+        if self.loc_watch.lost(d) and self.loc_scope != 'always' and t >= self.loc_scope_until:
+            self.get_logger().warn(f'{self.rid}: AMCL corrected my pose by {d:.2f} m within '
+                                   f'{self.loc_watch.window_s:.0f} s outside a recovery: pose kept (loc_watch_scope '
+                                   f'{self.loc_scope})')
+            self.loc_watch.reset()
+        elif self.loc_watch.lost(d):
             self.localization_lost(f'AMCL moved my pose {d:.2f} m within {self.loc_watch.window_s:.0f} s without odometry '
                                    f'moving there')
 
@@ -1960,6 +1972,7 @@ class SwarmAgent(Node):
         if self.clear_local.service_is_ready():
             self.clear_local.call_async(ClearEntireCostmap.Request())
         self.phase, self.recov_t0, self.recov_from = 'recovering', self.now(), (self.pose, self.odom_pose())
+        self.loc_scope_until = math.inf                   # the localization watch stops the robot during a recovery
         self.recov_yaw0 = self.odom_yaw()
         self.recov_dist, self.recov_forward_on, self.recov_ok = back, forward, False
         g = (DriveOnHeading if forward else BackUp).Goal(
@@ -2000,6 +2013,7 @@ class SwarmAgent(Node):
         self.recov_ok = False
         self.recov_req.clear(); self.recov_handle, self.recov_t0, self.recov_from = None, None, None
         self.recov_yaw0 = None
+        self.loc_scope_until = self.now() + self.loc_watch.window_s
         self.get_logger().info(f'{self.rid}: recovery: {why}, moved {d:.2f} m; planning the leg again')
         self.moved_gate = None
         if self.leg is not None:
@@ -2034,6 +2048,8 @@ class SwarmAgent(Node):
             self.recov_handle.cancel_goal_async()
         self.recov_req.clear()
         self.recov_handle, self.recov_t0, self.recov_from, self.recov_yaw0 = None, None, None, None
+        if self.loc_scope_until == math.inf:
+            self.loc_scope_until = self.now() + self.loc_watch.window_s
 
     def leave_bay(self, retry=False):
         """Leave the transfer spot. From an arm bay, first back straight out bay_exit_backup_m, then next_leg() plans
