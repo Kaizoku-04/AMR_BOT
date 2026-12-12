@@ -5,7 +5,8 @@ uint8 RELEASE_ROBOT=0    # target (a robot id) is gone: stop treating its last r
                          # count it out of the fleet (quorum). Applies to silence that began before `stamp`; if the
                          # robot is heard again after `stamp` it is back in the fleet.
 uint8 ACK_FAULT=1        # target (a robot id) was looked at by a person: retry what it gave up on (docking: back to
-                         # the staging node, fresh attempts)
+                         # the staging node, fresh attempts). Since 2026-12-12 also: a robot docked at an arm bay whose
+                         # cell is out of service (FAULT, e.g. a safeguard stop) backs out and docks again (AMR_BOT #26)
 
 uint8 PAUSE=2            # target: a robot id, or '' = the whole fleet. Takes no new work and stops at the next node it
                          # holds (as when isolated); keeps its task, heartbeat (status PAUSED) and reservations. An empty
