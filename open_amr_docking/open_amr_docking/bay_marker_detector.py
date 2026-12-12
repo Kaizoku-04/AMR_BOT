@@ -9,6 +9,11 @@ with the lidar's pose at the scan's time and stamped with it; the dock plugin tu
 Nothing is published when no V is found (the docking server times out on a lost detection).
 
     ros2 run open_amr_docking bay_marker_detector --ros-args -r __ns:=/amr_0 -p docks_file:=.../docks.yaml
+
+Per-robot calibration (ADR-051): parameter `dock_offset_m` (default 0) = how far this robot stops past the ideal docked
+pose, toward the marker, because its scanner reads long (a constant range offset reads as distance: +10 mm on every
+range -> the robot docks 10 mm too far in). The published pose is moved that far back toward the robot along the
+marker's own axis, so the dock plugin stops where the marker really is. Measured by tools/tests/dock_calibrate.py.
 """
 import math
 from collections import deque
@@ -26,7 +31,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 
-from .v_marker import detect
+from .v_marker import apply_dock_offset, detect
 
 
 def yaw_of(q):
@@ -56,6 +61,11 @@ class BayMarkerDetector(Node):
         self.create_subscription(Odometry, 'odom', self.on_odom, 50, callback_group=MutuallyExclusiveCallbackGroup())
         self.range = dp('activation_range', 2.5).value
         self.fov = math.radians(dp('fov_deg', 120.0).value) / 2
+        # per-robot dock calibration (ADR-051); the tracking state below always keeps the *measured* pose
+        self.dock_offset = float(dp('dock_offset_m', 0.0).value)
+        if abs(self.dock_offset) > 0.05:
+            self.get_logger().warn(f'dock_offset_m {self.dock_offset * 1000:+.1f} mm is beyond 50 mm: a calibration '
+                                   f'file for another robot, or the wrong unit (metres)?')
         self.line_tol = dp('line_tol', 0.008).value
         self.max_rms = dp('max_rms', 0.006).value
         self.tf = Buffer()
@@ -78,7 +88,8 @@ class BayMarkerDetector(Node):
         # (2026-10-05): scans not arriving, or this node's executor starved
         self.scans, self.max_cb_gap, self.last_cb = 0, 0.0, None
         self.create_timer(10.0, self.report)
-        self.get_logger().info(f'{len(self.markers)} markers: {", ".join(self.markers)}')
+        self.get_logger().info(f'{len(self.markers)} markers: {", ".join(self.markers)}; '
+                               f'dock_offset_m {self.dock_offset * 1000:+.1f} mm')
 
     def report(self):
         if self.found or self.missed:
@@ -255,6 +266,7 @@ class BayMarkerDetector(Node):
         if prev is not None and ts - prev[0] < 5.0:
             self.max_gap = max(self.max_gap, ts - prev[0])
         self.last_det = (ts, x, y, yaw, name)
+        x, y, yaw = apply_dock_offset((x, y, yaw), self.dock_offset)   # after last_det: tracking uses the measured pose
         msg = PoseStamped()
         msg.header.stamp, msg.header.frame_id = scan.header.stamp, self.out_frame
         msg.pose.position.x, msg.pose.position.y = x, y
