@@ -38,7 +38,7 @@ import tf2_ros
 from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import Pose2D, PoseStamped, PoseWithCovarianceStamped
 from builtin_interfaces.msg import Duration
-from nav2_msgs.action import BackUp, ComputeRoute, DriveOnHeading, DockRobot, FollowPath, UndockRobot
+from nav2_msgs.action import BackUp, ComputeRoute, DriveOnHeading, DockRobot, FollowPath, Spin, UndockRobot
 from nav2_msgs.msg import SpeedLimit
 from nav2_msgs.srv import ClearEntireCostmap, DynamicEdges
 from nav_msgs.msg import Path
@@ -235,6 +235,14 @@ class SwarmAgent(Node):
         # refused the arm, fleet run 2026-10-02)
         self.dock_tol = dp('dock_tol_m', 0.012).value
         self.dock_tol_yaw = math.radians(dp('dock_tol_deg', 1.5).value)
+        # docked within dock_tol_m but its heading off by more than dock_tol_deg and at most dock_trim_max_deg: turn on
+        # the spot by the error (Nav2 Spin about base_footprint: the position stays) and judge the dock again, up to
+        # dock_trims_max times per docking attempt, before the ~70 s back-out and redock. The docking server stops on
+        # distance only (docking_threshold), so the approach's heading residual stays in the dock: 17 of 160 docks in
+        # 8 shifts (2026-12-14) backed out for 1.5-3.8 deg alone, and c97_take2's amr_2 gave up after 3 of them.
+        self.dock_trim_max = math.radians(dp('dock_trim_max_deg', 6.0).value)
+        self.dock_trims_max = dp('dock_trims_max', 2).value
+        self.dock_trims = 0
         self.staging_tol = dp('staging_tol_m', 0.12).value
         self.dock_pose_msg = None
         self.create_subscription(PoseStamped, 'dock_pose', lambda m: setattr(self, 'dock_pose_msg', m), 10)
@@ -276,6 +284,7 @@ class SwarmAgent(Node):
         # from partway out of the bay the rest of the back-out is a straight BackUp to the staging node (backout_plan);
         # the undock only from within undock_from_bay_m of the bay, where its overshoot is that much at most
         self.backup_client = ActionClient(self, BackUp, 'backup')
+        self.spin_client = ActionClient(self, Spin, 'spin')        # the dock's yaw trim (trim_dock)
         self.drive_client = ActionClient(self, DriveOnHeading, 'drive_on_heading')
         self.undock_from_bay = dp('undock_from_bay_m', 0.05).value
         self.backout_speed = dp('backout_speed_mps', 0.15).value
@@ -1627,7 +1636,7 @@ class SwarmAgent(Node):
             self.get_logger().warn(f'{self.rid}: no docking server for {name}', throttle_duration_sec=10.0)
             return
         g = DockRobot.Goal(use_dock_id=True, dock_id=name, navigate_to_staging_pose=False)
-        self.dock_state, self.dock_t0 = 'sending', self.now()
+        self.dock_state, self.dock_t0, self.dock_trims = 'sending', self.now(), 0
         self.get_logger().info(f'{self.rid}: docking at {name}')
         tok = self.dock_req.send(wallclock.monotonic())
         self.dock_client.send_goal_async(g).add_done_callback(lambda f, name=name, tok=tok: self.on_dock_handle(f, name, tok))
@@ -1692,6 +1701,10 @@ class SwarmAgent(Node):
             self.get_logger().info(f'{self.rid}: dock check at {name}: standstill mean of {sd[4] if sd else 0} detections '
                                    f'{1000 * math.hypot(err[0], err[1]):.1f} mm {"" if sd else "(too few: server pose) "}'
                                    f'/ server pose {1000 * math.hypot(srv[0], srv[1]):.1f} mm')
+        if err is not None and (math.hypot(err[0], err[1]) <= self.dock_tol and
+                                self.dock_tol_yaw < abs(err[2]) <= self.dock_trim_max and
+                                self.dock_trims < self.dock_trims_max and self.spin_client.server_is_ready()):
+            return self.trim_dock(name, err)
         if err is not None and (math.hypot(err[0], err[1]) > self.dock_tol or abs(err[2]) > self.dock_tol_yaw):
             self.get_logger().warn(f'{self.rid}: docked at {name} but {1000 * err[0]:+.0f} / {1000 * err[1]:+.0f} mm, '
                                    f'{math.degrees(err[2]):+.1f} deg off: backing out to dock again')
@@ -1702,6 +1715,41 @@ class SwarmAgent(Node):
             return
         self.dock_state, self.reloc_at, self.reloc_tries = 'localizing', -1e9, 0
         self.localize_at_bay(name)
+
+    def trim_dock(self, name, err):
+        """Docked within dock_tol but err[2] off in heading: turn on the spot by -err[2] (Nav2 Spin, relative yaw),
+        then judge the dock again from a fresh standstill (settling). A rejected or failed spin is a failed docking
+        attempt like an inaccurate dock: back out and dock again."""
+        self.dock_trims += 1
+        self.dock_state = 'trimming'
+        self.get_logger().info(f'{self.rid}: docked at {name} {1000 * math.hypot(err[0], err[1]):.0f} mm but '
+                               f'{math.degrees(err[2]):+.1f} deg off: turning {math.degrees(-err[2]):+.1f} deg on the '
+                               f'spot (trim {self.dock_trims}/{self.dock_trims_max})')
+        g = Spin.Goal(target_yaw=float(-err[2]), time_allowance=Duration(sec=10))
+        self.spin_client.send_goal_async(g).add_done_callback(lambda f, name=name: self.on_trim_handle(f, name))
+
+    def on_trim_handle(self, f, name):
+        h = f.result()
+        if not h.accepted:
+            return self.trim_failed(name, 'spin rejected')
+        h.get_result_async().add_done_callback(lambda r, name=name: self.on_trim_done(r, name))
+
+    def on_trim_done(self, r, name):
+        if self.dock_state != 'trimming':
+            return                               # aborted meanwhile (task given back, operator)
+        if r.result().status == GoalStatus.STATUS_SUCCEEDED:
+            self.dock_state, self.settle_since, self.check_unknown_since = 'settling', None, None
+        else:
+            self.trim_failed(name, f'spin status {r.result().status}')
+
+    def trim_failed(self, name, why):
+        if self.dock_state != 'trimming':
+            return
+        self.get_logger().warn(f'{self.rid}: yaw trim at {name} failed ({why}): backing out to dock again')
+        self.dock_fails += 1
+        if self.dock_fails >= 3:
+            return self.give_up_dock(name)
+        self.back_out(name, 'inaccurate dock')
 
     def mark_docked(self, name):
         err = self.dock_error()
