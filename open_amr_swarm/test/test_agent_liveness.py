@@ -295,3 +295,49 @@ def test_wms_retargets_a_loaded_inbound_box(tmp_path):
         wms.destroy_node()
     finally:
         rclpy.shutdown()
+
+
+def _parked_detour(agent, phase):
+    from open_amr_swarm.agent import Leg
+    agent.parking = [7]
+    agent.task = Task(task_id='t0004', round=0, type=Task.FETCH_FROM_BIN, origin_id='n1', dest_id='n6')
+    agent.loaded, agent.noroute_parked = True, True
+    park, target = Leg(7, 0.0, RobotState.TO_DROP, final_precise=False), Leg(6, 4.0, RobotState.TO_DROP)
+    if phase == 'retry':
+        agent.leg, agent.legs = None, [park, target]
+    else:
+        agent.leg, agent.legs = park, [target]
+        agent.route, agent.next_idx = [2, 3, 4, 7], 2
+    agent.phase = phase
+    planned = []
+    agent.next_leg = lambda first=False: planned.append(agent.legs[0].target)
+    return planned
+
+
+@pytest.mark.parametrize('phase', ['retry', 'routing', 'driving'])
+def test_reopened_lanes_drop_the_parking_detour_of_a_loaded_robot(agent, phase):
+    """c88_dir: after the operator released the silent robot, two loaded robots kept driving to park_5 and deadlocked."""
+    planned = _parked_detour(agent, phase)
+    agent.drop_park_detour('5 lanes reopened')
+    assert not agent.noroute_parked and agent.leg is None and [l.target for l in agent.legs] == [6]
+    if phase == 'driving':
+        assert agent.last_node == 3 and planned == [6]          # planned again at once from the node just passed
+    else:
+        assert agent.phase == 'retry' and agent.retry_at <= agent.now()   # tick() plans the target next
+
+
+def test_at_the_parking_spot_already_nothing_to_drop(agent):
+    from open_amr_swarm.agent import Leg
+    agent.parking, agent.loaded, agent.noroute_parked = [7], True, True
+    agent.leg, agent.legs, agent.phase = None, [Leg(6, 4.0, RobotState.TO_DROP)], 'retry'
+    agent.drop_park_detour('lanes reopened')
+    assert not agent.noroute_parked and [l.target for l in agent.legs] == [6] and agent.phase == 'retry'
+
+
+def test_update_ghost_edges_calls_it_when_lanes_reopen(agent):
+    planned = _parked_detour(agent, 'retry')
+    agent.ghost_closed = {101: 1}                       # a lane closed for a silent robot now released / heard
+    agent.edges = lambda: {}
+    agent.sync_edges = lambda: None
+    agent.update_ghost_edges()
+    assert not agent.noroute_parked and [l.target for l in agent.legs] == [6]

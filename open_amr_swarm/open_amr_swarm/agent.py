@@ -848,9 +848,37 @@ class SwarmAgent(Node):
         self.get_logger().info(f'{self.rid}: routing around silent {sorted(ghosts) or "nobody"} '
                                f'({len(closed)} lanes closed, {len(opened)} reopened, {len(cut)} nodes cut off)')
         blocked = held | cut
+        if opened and self.noroute_parked and self.loaded:
+            self.drop_park_detour(f'{len(opened)} lanes reopened')
         if closed and self.phase == 'driving' and self.leg is not None and self.next_idx > 0 and \
                 blocked & set(self.route[self.next_idx:]) and self.route[self.next_idx] not in self.reserved:
             self.replan(f'my route passes silent {sorted(ghosts)}')
+
+    def drop_park_detour(self, why):
+        """check_noroute sent this loaded robot to a parking spot because its target was unreachable; lanes have
+        reopened (the silent robot was heard again or released by an operator): drop the detour, go on to the target.
+        c88_dir (2026-12-14): two loaded robots kept driving to park_5 after the release, deadlocked there, and the
+        outbound bay starved for the rest of the shift."""
+        self.noroute_parked = False
+        if self.leg is None and len(self.legs) > 1 and self.legs[0].target in self.parking:
+            self.legs.pop(0)                             # the detour not planned yet ('retry')
+            self.phase, self.retry_at = 'retry', self.now()
+        elif self.leg is not None and self.leg.target in self.parking and self.legs and self.phase == 'routing':
+            self.route_req.clear()                       # its route answer is ignored when it comes
+            self.leg, self.route_pending = None, False
+            self.phase, self.retry_at = 'retry', self.now()
+        elif self.leg is not None and self.leg.target in self.parking and self.legs and self.phase == 'driving':
+            self.stop_following()
+            if self.next_idx > 0:
+                self.last_node = self.route[self.next_idx - 1]
+            self.leg, self.phase = None, 'rerouting'
+        else:
+            return                                       # at the spot already: its retry of the target goes on
+        self.noroute_since = None
+        self.get_logger().warn(f'{self.rid}: {why}; dropping the parking detour, on to '
+                               f'{self.graph.name[self.legs[0].target]}')
+        if self.phase == 'rerouting':
+            self.next_leg(first=True)
 
     def replan(self, why):
         """Plan the current leg again from the node just passed (the route server has changed lanes)."""
