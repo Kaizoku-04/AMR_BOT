@@ -151,3 +151,11 @@ def test_docking_robot_holds_staging_and_bay_together(dock):
     """Rule 6 only counts peers: the robot that docks holds q0 (its staging node) and the bay at once."""
     res, blocked = plan_reservations(dock, DOCK_ROUTE, 3, Peer('amr_0', -1.0, 0.0), [], held=[1], p=P6)
     assert res == [1, 0] and not blocked
+
+
+def test_spot_breaker_picks_the_highest_member_heading_for_a_spot():
+    from open_amr_swarm.traffic import spot_breaker
+    assert spot_breaker(['amr_2', 'amr_0'], {'amr_2': 40, 'amr_0': 77}, {77, 78}) == 'amr_0'     # c88: amr_0 into park_5
+    assert spot_breaker(['amr_1', 'amr_3'], {'amr_1': 77, 'amr_3': 78}, {77, 78}) == 'amr_3'
+    assert spot_breaker(['amr_1', 'amr_3'], {'amr_1': 5, 'amr_3': 6}, {77}) is None              # no spot: usual rule
+    assert spot_breaker(['amr_1', 'amr_3'], {'amr_1': 77}, {77}) == 'amr_1'                      # a goal not heard

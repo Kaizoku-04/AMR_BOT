@@ -61,6 +61,16 @@ def wait_chain(me_id, waits):
     return chain, (chain[chain.index(cur):] if cur is not None else [])
 
 
+def spot_breaker(cycle, goals, spots):
+    """A deadlock cycle with a member heading for a parking spot: that member picks another spot instead of anyone
+    re-routing around a lane (at a dead-end spot the lane closed is the only way out: c88_dir 2026-12-14, amr_2 left
+    park_5 while amr_0 headed into it; closing park_5's exit made amr_2's target unreachable for the rest of the shift).
+    cycle: member ids; goals: id -> goal node (heartbeats' goal_node); spots: parking node ids. Every member computes
+    the same answer: the highest id among those heading for a spot, or None (no such member: the usual rule applies)."""
+    soft = [r for r in cycle if goals.get(r) in spots]
+    return max(soft) if soft else None
+
+
 def plan_reservations(graph, route, next_idx, me, peers, held, p: TrafficParams = TrafficParams(), extend=True):
     """Decide which nodes this robot holds this cycle.
 
