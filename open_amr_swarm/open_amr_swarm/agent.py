@@ -53,7 +53,7 @@ from .energy import (ChargeParams, ChargerPeer, DrainEstimator, bid_penalty_s, c
 from .lane_graph import LaneGraph
 from .localization import LocWatch
 from .liveness import (LivenessParams, Pending, acked, announcer, ghost_hold, outranks, quorum, reclaimable)
-from .traffic import Peer, TrafficParams, plan_reservations, wait_chain
+from .traffic import Peer, TrafficParams, plan_reservations, spot_breaker, wait_chain
 
 STATE_QOS = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
 EVENT_QOS = QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE,
@@ -1554,6 +1554,14 @@ class SwarmAgent(Node):
             return
         w, states, ghosts = self.waits()
         chain, cycle = wait_chain(self.rid, w)
+        if cycle and self.rid in cycle and self.parking:
+            goals = {r: states[r].goal_node for r in cycle if r in states}
+            goals[self.rid] = self.goal_node()
+            breaker = spot_breaker(cycle, goals, self.parking)
+            if breaker is not None:
+                if breaker == self.rid:
+                    self.repick_spot(f'deadlock cycle {cycle}')
+                return                                   # the one heading for a spot gives way: no lane closed
         if not cycle and self.graph.kind.get(self.route[self.next_idx]) in ('queue', 'bay'):
             # a dock queue is the only way into its bay: re-routing around a blocked queue edge finds no route (405)
             # and retried every 2.5 min for a whole shift behind a STUCK robot at the bay (2026-10-03) — wait in line
@@ -1564,6 +1572,22 @@ class SwarmAgent(Node):
         if (cycle and self.rid in cycle and self.rid == max(cycle)) or long_block:
             why = f'deadlock cycle {cycle}' if cycle else f'blocked {self.wait_s:.0f}s behind {chain[1:]}'
             self.reroute_around(self.route[self.next_idx - 1], self.route[self.next_idx], why)
+
+    def repick_spot(self, why):
+        """Deadlocked on the way to a parking spot: head for another one (traffic.spot_breaker)."""
+        cur = self.leg.target if self.leg is not None else None
+        if cur not in self.parking or self.next_idx == 0:
+            return False
+        new = self.pick(self.route[self.next_idx - 1], [p for p in self.parking if p != cur])
+        if new is None:
+            return False
+        self.last_reroute = self.now()
+        self.get_logger().warn(f'{self.rid}: {why} -> heading for {self.graph.name[new]} instead of {self.graph.name[cur]}')
+        self.stop_following()
+        self.legs.insert(0, Leg(new, self.leg.dwell_s, self.leg.drive_status, final_precise=self.leg.precise))
+        self.last_node, self.phase = self.route[self.next_idx - 1], 'rerouting'
+        self.next_leg(first=True)
+        return True
 
     def reroute_around(self, a, b, why):
         eid = self.graph.edge_id.get((a, b))

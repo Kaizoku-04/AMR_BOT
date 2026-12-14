@@ -341,3 +341,39 @@ def test_update_ghost_edges_calls_it_when_lanes_reopen(agent):
     agent.sync_edges = lambda: None
     agent.update_ghost_edges()
     assert not agent.noroute_parked and [l.target for l in agent.legs] == [6]
+
+def _cycle(agent, my_target, peer_goal):
+    """amr_0 drives 2 -> 3 and waits for node 3 (held by amr_1); amr_1 yields waiting for node 2 (held by me)."""
+    from open_amr_swarm.agent import Leg
+    agent.parking = [5, 7]
+    agent.phase, agent.route, agent.next_idx, agent.reserved = 'driving', [2, 3, my_target], 1, [2]
+    agent.leg, agent.legs = Leg(my_target, 0.0, RobotState.IDLE, final_precise=False), []
+    agent.wait_s, agent.last_reroute = 30.0, -1e9
+    beat(agent, 'amr_1', status=RobotState.YIELDING, route=[2, 1], reserved_nodes=[3], goal_node=peer_goal)
+    calls = {'reroute': [], 'planned': []}
+    agent.reroute_around = lambda a, b, why: calls['reroute'].append((a, b))
+    agent.next_leg = lambda first=False: calls['planned'].append(agent.legs[0].target)
+    agent.pick = lambda start, spots: 5 if 5 in spots else None
+    return calls
+
+
+@pytest.mark.parametrize('agent', [('amr_1', 4)], indirect=True)
+def test_dead_end_deadlock_the_robot_heading_for_a_spot_takes_another(agent):
+    """c88_dir: amr_0 (into park_5) and amr_2 (leaving it) deadlocked; the highest id closed its own only exit."""
+    agent.rid = 'amr_2'                       # highest id, leaving the spot: must not close its exit
+    calls = _cycle(agent, 6, 7)               # my goal 6 (not a spot), amr_1 heads for spot 7
+    agent.maybe_break_deadlock()
+    assert calls == {'reroute': [], 'planned': []}          # amr_1 gives way, I wait
+
+
+def test_dead_end_deadlock_I_head_for_the_spot_so_I_repick(agent):
+    calls = _cycle(agent, 7, 6)               # I (amr_0) head for spot 7, amr_1 does not
+    agent.maybe_break_deadlock()
+    assert calls['reroute'] == [] and calls['planned'] == [5] and agent.last_node == 2 and agent.phase == 'rerouting'
+
+
+def test_no_spot_in_the_cycle_keeps_the_highest_id_rule(agent):
+    agent.rid = 'amr_2'
+    calls = _cycle(agent, 6, 4)
+    agent.maybe_break_deadlock()
+    assert calls['reroute'] == [(2, 3)]
