@@ -89,6 +89,8 @@ def spawn(context):
                                              'cycle_s': float(lc('arm_cycle_s')), 'swap_s': float(lc('pallet_swap_s')),
                                              'fault_at_s': float(fault[1]) if f else 0.0,
                                              'fault_for_s': float(fault[2]) if f else 0.0,
+                                             'state_file': os.path.join(lc('station_state_dir'), f'{sid}.json')
+                                             if lc('station_state_dir') else '',
                                              'cell': lc('cells') == 'true', 'use_sim_time': True}]))
     if lc('mode') != 'none' and lc('wms') == 'open_amr_wms':
         # the WMS package (ADR-042) in place of mission_generator: same topics, same rules; a fresh store per run (out_dir)
@@ -113,6 +115,8 @@ def generate_launch_description():
         DeclareLaunchArgument('robots', default_value='6'),
         DeclareLaunchArgument('agent_params', default_value='',
                               description="extra swarm_agent parameters for every robot, 'name:=value,name2:=value2'"),
+        DeclareLaunchArgument('station_state_dir', default_value='',
+                              description='where the arm stations keep their state over a restart (a site); empty = start fresh'),
         DeclareLaunchArgument('mode', default_value='mission', description='mission | goto_random | none'),
         DeclareLaunchArgument('duration_s', default_value='0', description='sim seconds, 0 = run forever'),
         DeclareLaunchArgument('open_tasks', default_value='', description='default robots + 2: nobody idles for lack of work'),

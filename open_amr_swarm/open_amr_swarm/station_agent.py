@@ -12,6 +12,8 @@ cell:=true — the arm is a real cell (open_amr_arm_cell cell_controller at /<st
 the bay before the arm entered the deck zone is cancelled.
 Runs until killed; uses sim time.
 """
+import json
+import os
 import time as wallclock
 
 import rclpy
@@ -27,7 +29,7 @@ from open_amr_msgs.msg import ArmCellState, RobotState, StationState, Transfer
 from .agent import EVENT_QOS, STATE_QOS
 from .lane_graph import LaneGraph
 from .liveness import Pending
-from .station import C_DECK, C_NONE, C_PALLET, C_TOOL, DEPALLETIZE, FAULT, JOB_NAMES, PALLETIZE, PREPARE, STARVED, \
+from .station import C_DECK, C_NONE, C_PALLET, C_TOOL, DEPALLETIZE, FAULT, JOB_NAMES, Job, PALLETIZE, PREPARE, STARVED, \
     STATE_NAMES, CellStation, Station, StationParams
 
 
@@ -43,7 +45,7 @@ class StationAgent(Node):
         p = StationParams(role=role, capacity=dp('capacity', 24).value, cycle_s=dp('cycle_s', 8.0).value,
                           swap_s=dp('swap_s', 180.0).value)
         pallets = [int(n) for n in dp('pallets', [p.capacity if role == 'receiving' else 0] * 2).value]
-        self.cell = dp('cell', False).value
+        self.cell, self.bad_state = dp('cell', False).value, ''
         self.st = (CellStation if self.cell else Station)(p, pallets)
         if self.cell:
             self.deck_nominal = dp('deck_s_nominal', 3.0).value      # announced transfer time (box visuals)
@@ -61,6 +63,10 @@ class StationAgent(Node):
             # takes one goal at a time). Settled from the cell's heartbeat, never booked as failed on the rejection
             self.orphan, self.orphan_t, self.cycles_at_send = None, 0.0, None
             self.create_subscription(ArmCellState, f'/{self.sid}/cell/state', self.on_cell, 10)
+        # what a restarted station must not forget (a crash or power cut): stock, the carton on the tool, the last task
+        # served and the job the cell was given. '' = off (a simulation starts fresh)
+        self.state_file, self.saved = dp('state_file', '').value, None
+        self.restore()
         self.fault_at, self.fault_for = dp('fault_at_s', 0.0).value, dp('fault_for_s', 0.0).value
         self.peer_timeout = dp('peer_timeout_s', 3.0).value
         self.robots = {}                 # robot_id -> (RobotState, receive wall time)
@@ -89,6 +95,66 @@ class StationAgent(Node):
         return {ArmCellState.STARTING: 'cell starting', ArmCellState.STOPPED: 'arm safety stop'}.get(
             c.state, f'cell fault: {c.fault}')
 
+    # ---------------------------------------------------------------- surviving a restart
+    def snapshot(self):
+        s, j = self.st, getattr(self.st, 'job', None)
+        d = dict(station=self.sid, capacity=s.p.capacity, pallets=[int(n) for n in s.pallets], served=s.served,
+                 transfers=s.transfers, held=getattr(s, 'held', None), lost=getattr(s, 'lost', 0),
+                 deck_pending=getattr(s, 'deck_pending', None), job=None)
+        if j is not None and self.cell:
+            d.update(job=[j.kind, j.pallet, j.slot, j.robot, j.task, j.held], cycles=self.cycles_at_send)
+        elif not self.cell and s.receiving and s.active is not None:
+            d['pallets'][s.active] += 1                      # the timed station starts an interrupted transfer again
+        return json.loads(json.dumps(d))                     # tuples -> lists, as read back
+
+    def save(self):
+        """Written when it changed, whole or not at all (rename). Before a goal goes to the cell, after every other change."""
+        if not self.state_file or self.bad_state or self.snapshot() == self.saved:
+            return
+        d = self.snapshot()
+        try:
+            with open(self.state_file + '.tmp', 'w') as f:
+                json.dump(d, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(self.state_file + '.tmp', self.state_file)
+            self.saved = d
+        except OSError as e:
+            self.get_logger().error(f'{self.sid}: cannot write {self.state_file}: {e}', throttle_duration_sec=30.0)
+
+    def restore(self):
+        """Go on from the state file. A job the cell was given is settled from the cell's heartbeat (settle_orphan): still
+        running, completed (its transfer count went up), never run, or failed. So a robot at the bay never gets a second
+        carton for the same task."""
+        if not self.state_file or not os.path.exists(self.state_file):
+            return
+        try:
+            with open(self.state_file) as f:
+                d = json.load(f)
+            if d['station'] != self.sid or len(d['pallets']) != len(self.st.pallets):
+                raise ValueError(f"it belongs to {d['station']} with {len(d['pallets'])} pallets")
+            job = Job(*d['job'][:5], held=d['job'][5]) if self.cell and d['job'] else None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            # guessing could load a robot twice: stay out of service until a person has looked
+            self.bad_state = f'state file {self.state_file} unreadable ({e}): check the cell, then delete the file'
+            self.get_logger().error(f'{self.sid}: {self.bad_state}')
+            return
+        s = self.st
+        s.pallets, s.served, s.transfers = list(d['pallets']), d['served'], d['transfers']
+        if self.cell:
+            s.held = tuple(d['held']) if d['held'] else None
+            s.deck_pending, s.lost = (tuple(d['deck_pending']) if d['deck_pending'] else None), d['lost']
+            if job is not None:
+                if job.kind == PREPARE:
+                    s.job = job
+                else:
+                    s._busy(job)
+                self.sent_job, self.cycles_at_send = job, d.get('cycles')
+                self.orphan, self.orphan_t = job, wallclock.monotonic()
+        self.saved = d
+        self.get_logger().warn(f'{self.sid}: restarted: stock {s.pallets}, last served "{s.served}"'
+                               + (f', {JOB_NAMES[job.kind]} for {job.task or "nobody"} was under way' if job else ''))
+
     # ---------------------------------------------------------------- cell jobs (ArmTransfer)
     def send(self, job, retry=False):
         self.phase, self.left_since = '', None
@@ -101,6 +167,7 @@ class StationAgent(Node):
         elif job.kind == DEPALLETIZE and not job.held:
             g.stock[job.pallet] += 1
         self.goal, self.sending, self.sent_job = None, True, job
+        self.save()                          # first on disk, then to the arm
         tok = self.req.send(wallclock.monotonic(), retry)
         if not self.client.server_is_ready():
             return                           # not discovered yet: guard_lost() sends it again after ack_timeout
@@ -186,9 +253,15 @@ class StationAgent(Node):
                 self.st.deck_clear(now)
             return
         self.orphan = None
-        if self.cycles_at_send is not None and c.cycles > self.cycles_at_send:
+        if self.cycles_at_send is not None and c.cycles < self.cycles_at_send:
+            # the cell started again too: nobody knows where the carton is
+            self.bad_state = (f'{self.sid} and its cell both restarted during {JOB_NAMES[j.kind]} for {j.task or "nobody"}: '
+                              f'check where that carton is, then delete {self.state_file or "the state file"} and restart')
+            self.get_logger().error(self.bad_state)
+        elif self.cycles_at_send is not None and c.cycles > self.cycles_at_send:
             self.get_logger().info(f'{self.sid}: the unacknowledged {JOB_NAMES[j.kind]} pallet {j.pallet} slot '
                                    f'{j.slot} completed on the cell (transfers {self.cycles_at_send} -> {c.cycles})')
+            self.st.deck_clear(now)          # also when no heartbeat in that phase was heard
             self.st.finished(now, True, self.CARTON_AFTER[j.kind])
         elif c.state in (ArmCellState.READY, ArmCellState.HOLDING):
             self.get_logger().warn(f'{self.sid}: the cell is idle and never ran {JOB_NAMES[j.kind]} pallet {j.pallet} '
@@ -249,13 +322,13 @@ class StationAgent(Node):
         fault = self.fault_for > 0 and self.fault_at <= el < self.fault_at + self.fault_for
         prev = self.st.state
         if self.cell:
-            why = 'fault injected' if fault else self.cell_down()
+            why = 'fault injected' if fault else self.bad_state or self.cell_down()
             if why and prev != FAULT:
                 self.get_logger().warn(f'{self.sid}: out of service: {why}')
             self.cell_tick(now, self.at_bay(), why)
             started = None
         else:
-            started = self.st.step(now, self.at_bay(), fault)
+            started = self.st.step(now, self.at_bay(), fault or bool(self.bad_state))
         for _, text in self.st.log:
             self.get_logger().info(f'{self.sid}: {text}')
         self.st.log.clear()
@@ -272,6 +345,7 @@ class StationAgent(Node):
                                    f'slot {started.slot}, stock {self.st.pallets}')
         elif prev != self.st.state and self.st.state == STARVED:
             self.get_logger().info(f'{self.sid}: starved (pallets {self.st.pallets})')
+        self.save()
         self.publish()
 
     def publish(self):
