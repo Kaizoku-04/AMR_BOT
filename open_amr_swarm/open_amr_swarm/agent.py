@@ -263,6 +263,9 @@ class SwarmAgent(Node):
         self.det_window = dp('dock_check_window_s', 1.0).value
         self.dets = []                   # (receive time, x, y, yaw) of detected_dock_pose: the marker apex in odom
         self.settle_since = None         # docking: when the robot was first seen still after the server's success
+        self.settle_at, self.settle_t0 = None, None              # the place it stands at; when the server reported success
+        self.settle_tol = dp('settle_tol_m', 0.003).value
+        self.settle_timeout = dp('settle_timeout_s', 10.0).value
         if self.dock_bays:
             self.create_subscription(PoseStamped, 'detected_dock_pose', self.on_detection, 10)
         # docked at a bay, the bay's surveyed pose + the marker-measured dock error is the robot's pose to millimetres;
@@ -330,6 +333,9 @@ class SwarmAgent(Node):
         self.bid_verdict = {}                            # task_id -> 'eligible' | the kind of its ineligibility
         # own state
         self.pose, self.prev_pose, self.speed_est = None, None, 0.0
+        # recorded shifts: the transforms are 33 ms old at p99, 100 ms at most (tools/tests/tf_age.py), so 1 s is a fault
+        self.pose_stamp = None
+        self.pose_age, self.pose_max_age, self.stale_status = 0.0, dp('pose_max_age_s', 1.0).value, None
         self.status, self.battery = RobotState.IDLE, 1.0
         self.bms = False                 # a BMS reports: energy rules active (without one the battery reads 1.0)
         self.charging, self.must_charge, self.charger = False, False, None
@@ -746,6 +752,9 @@ class SwarmAgent(Node):
     def tick(self):
         if not self.update_pose():
             return
+        if self.hold_stale_pose():
+            self.publish_state()           # still heard by the fleet: silence would get its task re-auctioned
+            return
         if self.last_node is None:
             self.last_node = self.graph.id(self.initial_node) if self.initial_node else self.graph.nearest(*self.pose[:2])
             self.reserved = [self.last_node]
@@ -1009,10 +1018,15 @@ class SwarmAgent(Node):
             t = self.tf.lookup_transform('map', 'base_footprint', Time())
         except Exception:
             return False
+        stamp = stamp_s(t.header.stamp)
+        self.pose_age = self.now() - stamp if stamp > 0.0 else 0.0       # 0: a static or unstamped transform
+        if self.pose_age > self.pose_max_age:
+            return self.pose is not None         # the old pose stays; its "no motion" must not read as a standstill
         q = t.transform.rotation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         x, y = t.transform.translation.x, t.transform.translation.y
-        if self.pose is not None:
+        fresh, self.pose_stamp = stamp <= 0.0 or stamp != self.pose_stamp, stamp
+        if self.pose is not None and fresh:          # the same transform again says nothing about the speed
             step = math.hypot(x - self.pose[0], y - self.pose[1])
             # not a millimetre since the last tick = stopped, now (the filtered estimate took ~0.6 s to fall below the
             # cells' 0.02 m/s interlock threshold after every dock, fleet run 2026-10-02)
@@ -1024,6 +1038,27 @@ class SwarmAgent(Node):
         except Exception:
             return True
         self.check_localization(self.now(), _pose2d(mo), _pose2d(ob))
+        return True
+
+    def hold_stale_pose(self):
+        """True while the newest map pose is older than pose_max_age_s (odometry or AMCL stopped: the TF buffer goes on
+        answering with the last one). The robot is then driving blind and a frozen pose looks like a standstill: stop,
+        report STUCK, no bids; go on by itself once the pose is fresh again."""
+        if self.pose_age <= self.pose_max_age:
+            if self.stale_status is not None:
+                self.get_logger().warn(f'{self.rid}: the pose is fresh again: resuming')
+                self.status, self.stale_status = self.stale_status, None
+            return False
+        if self.stale_status is None:
+            self.get_logger().error(f'{self.rid}: my pose is {self.pose_age:.1f} s old (odometry or localization '
+                                    f'stopped): stopping until it is fresh')
+            self.stale_status = self.status
+            if self.phase == 'recovering':
+                if self.recov_handle is not None:
+                    self.recov_handle.cancel_goal_async()
+                self.recovery_done('pose lost')
+            self.stop_following()                # drive() sends the path again afterwards
+        self.status = RobotState.STUCK
         return True
 
     def check_localization(self, t, map_odom, odom_base):
@@ -1554,6 +1589,9 @@ class SwarmAgent(Node):
         if self.docking:
             if self.dock_state == 'settling' and self.settled():
                 self.check_dock(self.dock_name)
+            elif self.dock_state == 'settling' and self.settle_since is not None and self.settle_t0 is not None and \
+                    self.settle_at is not None and self.settle_since - self.settle_t0 > self.settle_timeout:
+                self.dock_failed(self.dock_name, f'docked but still moving {self.settle_timeout:.0f} s later')
             elif self.dock_state == 'localizing':
                 self.localize_at_bay(self.dock_name)
             return self.dock_state == GoalStatus.STATUS_SUCCEEDED
@@ -1718,18 +1756,26 @@ class SwarmAgent(Node):
             # creeps a few mm (~5 mm/s, ~1 s) — the cell's dock sensor and its interlock then disagreed under a
             # descending arm (fleet run 2026-10-02). final_reached() finishes it (settled() then check_dock()).
             self.dock_state, self.settle_since, self.dock_name, self.dock_retries = 'settling', None, name, res.num_retries
-            self.check_unknown_since = None
+            self.check_unknown_since, self.settle_at, self.settle_t0 = None, None, self.now()
         else:
             self.dock_failed(name, f'error {res.error_code} {res.error_msg}'.strip(), res.error_code, res.error_msg)
 
     def settled(self):
-        """Docking: the robot has stood still (no mm of motion per 0.2 s tick) for 0.5 s."""
-        if self.speed_est > 0.0:
-            self.settle_since = None
+        """Docking: the robot has stayed within settle_tol_m (3 mm) of one place for the time the check needs. Measured in
+        odometry where there is one: real encoders and AMCL never repeat a pose to the digit, so "no motion at all"
+        would never come true on a robot (and AMCL can still correct the map pose after the stop)."""
+        here, now = self.odom_pose(), self.now()
+        if here is None:
+            if self.speed_est > 0.0:
+                self.settle_since = None
+                return False
+        elif self.settle_at is None or math.hypot(here[0] - self.settle_at[0], here[1] - self.settle_at[1]) > \
+                self.settle_tol:
+            self.settle_at, self.settle_since = here, now        # moved: the time starts again from this place
             return False
-        self.settle_since = self.settle_since or self.now()
+        self.settle_since = self.settle_since or now
         # long enough for the standstill mean of the marker detections (standstill_dock: >= 10 at ~25 Hz)
-        return self.now() - self.settle_since >= (max(0.5, self.det_window) if self.dock_bays else 0.5)
+        return now - self.settle_since >= (max(0.5, self.det_window) if self.dock_bays else 0.5)
 
     def check_dock(self, name):
         """Settled: accurate enough -> docked; else back out to staging and dock again."""
