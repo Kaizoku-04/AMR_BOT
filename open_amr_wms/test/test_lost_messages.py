@@ -18,7 +18,7 @@ NODES = NODES.get("nodes", NODES)
 
 class Rig:
     def __init__(self, orders=False, **kw):
-        self.t, self.sent = 10.0, []
+        self.t, self.sent, self.loaded = 10.0, [], set()
         store = Store()
         src = Orders(store) if orders else None
         self.w = Wms(NODES, publish=lambda topic, m: self.sent.append((topic, m)), now=lambda: self.t, store=store,
@@ -31,7 +31,7 @@ class Rig:
             self.t += step
             for r, v in shows.items():
                 tid, rnd = v if isinstance(v, tuple) else (v, 0)
-                self.w.on_state(RobotState(robot_id=r, task_id=tid, task_round=rnd,
+                self.w.on_state(RobotState(robot_id=r, task_id=tid, task_round=rnd, loaded=r in self.loaded,
                                            stamp=Time(sec=int(self.t))))
             self.w.tick()
 
@@ -140,3 +140,27 @@ def test_withdrawn_but_delivered_asn_box_is_received_once():
     r.claim('amr_2', t1, action=Claim.DONE)
     a = src.asns['A1']
     assert a['received'] == 1 and a['state'] == 'RECEIVED' and a['requeue'] == []
+
+
+def test_lost_pickup_and_done_are_not_offered_again(rig):
+    """Neither the Transfer nor the DONE arrived: the heartbeats showed the box on the deck."""
+    rig.claim('amr_2', rig.tid)
+    rig.beat(3, amr_2=rig.tid)
+    rig.loaded.add('amr_2'); rig.beat(3, amr_2=rig.tid); rig.loaded.clear()
+    rig.beat(15, amr_2='')
+    assert rig.w.meta[rig.tid]['stranded'] and not rig.claims(Claim.RELEASE)
+
+
+def test_a_robot_back_from_a_gap_without_its_task_is_checked_by_a_person(rig):
+    rig.claim('amr_2', rig.tid)
+    rig.beat(3, amr_2=rig.tid)
+    rig.beat(12, amr_0='')                                    # out of contact: it may have picked up and delivered
+    rig.beat(15, amr_2='', amr_0='')
+    assert rig.w.meta[rig.tid]['stranded'] and not rig.claims(Claim.RELEASE)
+
+
+def test_a_loaded_holder_keeps_its_record_when_another_robot_shows_the_task(rig):
+    rig.claim('amr_2', rig.tid)
+    rig.w.on_transfer(Transfer(task_id=rig.tid, robot_id='amr_2', kind=Transfer.BIN_TO_ROBOT))
+    rig.beat(8, amr_2='', amr_1=rig.tid)
+    assert rig.w.meta[rig.tid]['robot'] == 'amr_2'

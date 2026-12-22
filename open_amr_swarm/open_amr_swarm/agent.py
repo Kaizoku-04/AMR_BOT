@@ -441,8 +441,9 @@ class SwarmAgent(Node):
         if cur is None or m.round >= cur.round:
             self.tasks[m.task_id] = m
         self.first_seen.setdefault(m.task_id, stamp_s(m.stamp))
-        # offered in a newer round than the claim I know, and nobody I hear is on it: its RELEASE never reached me
-        if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) and \
+        # offered again well after the claim I know, and nobody I hear is on it: its RELEASE never reached me. (Not on
+        # the very next round: that offer can cross the CLAIM, before the winner's heartbeat shows the task.)
+        if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) + 1 and \
                 (self.task is None or self.task.task_id != m.task_id) and \
                 not any(s.task_id == m.task_id for s, _ in self.peers.values()):
             del self.claims[m.task_id]

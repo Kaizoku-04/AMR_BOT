@@ -99,6 +99,7 @@ class Wms:
         self.node_id = {n: v['id'] for n, v in nodes.items()}
         self.robots, self.robot_rx, self.released, self.mismatch = {}, {}, {}, {}
         self.lost_end_s, self.unshown = lost_end_s, {}    # task_id -> since when its robot reports without it
+        self.shown_empty = {}                    # task_id -> when its robot last reported it with an empty deck
         self.stations, self.stale_stations = {}, set()
         self.t0, self.cancelled = None, 0
         self.shares, self.dock = {}, {}
@@ -509,19 +510,25 @@ class Wms:
 
     def check_lost_ends(self):
         """A claimed task whose robot is heard but has reported without it for lost_end_s: its DONE or RELEASE (each
-        sent once) was lost, or its agent restarted. Nothing loaded: offer it again. A box was on the deck: delivered
-        or not can't be told from here, a person checks (as after a WMS restart)."""
+        sent once) was lost, or its agent restarted. Offer it again only if the robot was heard with an empty deck right
+        up to the moment it dropped the task; otherwise it may have picked the box up, even delivered it, and a person
+        checks (as after a WMS restart)."""
         t, shown = self.now(), {s.task_id for r, s in self.robots.items() if s.task_id and not self.silent(r)}
         for tid, m in self.live():
             rid = m['robot']
             if m['claimed'] is None or m['stranded'] or rid not in self.robots or self.silent(rid) or \
                     self.robots[rid].task_id == tid:
                 self.unshown.pop(tid, None)
+                if rid in self.robots and not self.silent(rid) and self.robots[rid].task_id == tid:
+                    if self.robots[rid].loaded:
+                        m['on_robot'] = True              # (its pickup Transfer may be lost)
+                    else:
+                        self.shown_empty[tid] = t
                 continue
             if tid in shown or t - max(self.unshown.setdefault(tid, t), m['claimed']) < self.lost_end_s:
                 continue                                  # (another robot shows it: reconcile() settles that)
-            del self.unshown[tid]
-            if m['on_robot']:
+            gap = self.unshown.pop(tid) - max(self.shown_empty.pop(tid, 0.0), m['claimed'])
+            if m['on_robot'] or gap > self.peer_timeout:
                 m['verify'] = True
                 self.strand(tid, f'VERIFY: {rid} no longer shows the task but no DONE arrived; it was delivered or lost '
                                  f'(check {m["bin"] or m["dest"]}; resolve as done or re-offer)')
@@ -606,7 +613,8 @@ class Wms:
         if t - first < self.reconcile_s:
             return
         holder = self.robots.get(m['robot'])
-        if m['claimed'] is not None and m['done'] is None and s.task_round >= m.get('claim_round', 0) and \
+        if m['claimed'] is not None and m['done'] is None and not m['on_robot'] and \
+                s.task_round >= m.get('claim_round', 0) and \
                 holder is not None and not self.silent(m['robot']) and holder.task_id != s.task_id:
             old, m['robot'], m['claim_round'] = m['robot'], s.robot_id, s.task_round
             self.mismatch.pop(key)

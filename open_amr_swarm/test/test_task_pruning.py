@@ -65,6 +65,8 @@ def test_a_task_withdrawn_inside_the_bid_window_is_not_started(agent):
 def test_a_newer_offer_clears_a_claim_nobody_holds(agent):
     agent.on_task(task()); agent.on_claim(claim('t1', Claim.CLAIM))
     agent.on_task(task(rnd=1))
+    assert agent.claims['t1'] == 'amr_1'                         # this offer may have crossed the claim
+    agent.on_task(task(rnd=2))
     assert 't1' not in agent.claims
 
 
