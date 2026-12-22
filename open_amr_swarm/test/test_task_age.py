@@ -30,7 +30,7 @@ def agent(tmp_path):
     a.pose, a.last_node, a.reserved, a.synced = (0.0, 0.0, 0.0), 0, [0], True
     a.now = lambda: a.clock[0]
     a.get_logger = lambda: type('L', (), {'info': lambda self, m: a.lines.append(m),
-                                          'warn': lambda self, m: None, 'error': lambda self, m: None,
+                                          'warn': lambda self, m, **k: None, 'error': lambda self, m, **k: None,
                                           'debug': lambda self, m: None})()
     a.estimate = lambda start, goal, cb: a.bid_on.append(a.graph.name[goal])
     yield a

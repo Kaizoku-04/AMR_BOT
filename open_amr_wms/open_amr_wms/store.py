@@ -5,6 +5,7 @@ WMS killed at any instant restarts with what it had told the fleet. ':memory:' f
 """
 import json
 import sqlite3
+import time
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bins (bin_id TEXT PRIMARY KEY, full INTEGER NOT NULL, sku TEXT, box_id TEXT,
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS counters (key TEXT PRIMARY KEY, value INTEGER);
 
 class Store:
     def __init__(self, path=':memory:'):
+        self.path = path
         # one connection, shared by the ROS executor and the REST threads; every access holds the WMS lock (api.py)
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         if path != ':memory:':
@@ -57,6 +59,15 @@ class Store:
 
     def set_counter(self, key, value):
         self.db.execute('INSERT OR REPLACE INTO counters VALUES (?,?)', (key, int(value)))
+
+    def id_tag(self):
+        """Suffix that makes this database's task ids its own ('' in memory): a lost database starts at t0001 again, and
+        robots still running ignore the ids of tasks they saw finished. Kept in the store; an older one stays untagged."""
+        v = self.counter('id_tag', -1)
+        if v < 0:
+            v = int(time.time()) if self.path != ':memory:' and self.counter('seq') == 0 else 0
+            self.set_counter('id_tag', v)
+        return f'-{v:x}' if v else ''
 
     def close(self):
         self.db.close()

@@ -443,6 +443,11 @@ class SwarmAgent(Node):
         if cur is None or m.round >= cur.round:
             self.tasks[m.task_id] = m
         self.first_seen.setdefault(m.task_id, stamp_s(m.stamp))
+        skew = self.now() - stamp_s(m.stamp)              # bids close bid_window after the stamp, on my clock
+        if abs(skew) > self.bid_window:
+            self.get_logger().error(f'{self.rid}: the offer of {m.task_id} is stamped {skew:+.1f} s from my clock: the '
+                                    f'WMS and robot clocks differ (NTP?) or the network is slow; bids will be missed',
+                                    throttle_duration_sec=30.0)
         # offered again well after the claim I know, and nobody I hear is on it: its RELEASE never reached me. (Not on
         # the very next round: that offer can cross the CLAIM, before the winner's heartbeat shows the task.)
         if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) + 1 and \

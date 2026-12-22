@@ -75,3 +75,13 @@ def test_a_newer_offer_keeps_the_claim_of_a_robot_on_the_task(agent):
     agent.on_state(RobotState(robot_id='amr_1', task_id='t1', stamp=Time(sec=2)))
     agent.on_task(task(rnd=1))                                   # the WMS missed the claim
     assert agent.claims['t1'] == 'amr_1'
+
+
+def test_an_offer_from_a_wrong_clock_is_reported(agent):
+    said = []
+    agent.get_logger = lambda: type('L', (), {'error': lambda s, m, **k: said.append(m), 'warn': lambda s, m, **k: 0,
+                                              'info': lambda s, m, **k: 0})()
+    agent.now = lambda: 1.2; agent.on_task(task('t1'))
+    assert not said
+    agent.now = lambda: 8.5; agent.on_task(task('t2'))
+    assert 'clocks differ' in said[0]

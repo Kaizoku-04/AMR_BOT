@@ -164,3 +164,12 @@ def test_a_loaded_holder_keeps_its_record_when_another_robot_shows_the_task(rig)
     rig.w.on_transfer(Transfer(task_id=rig.tid, robot_id='amr_2', kind=Transfer.BIN_TO_ROBOT))
     rig.beat(8, amr_2='', amr_1=rig.tid)
     assert rig.w.meta[rig.tid]['robot'] == 'amr_2'
+
+
+def test_task_ids_belong_to_their_database(tmp_path):
+    """A lost database starts numbering again: its ids must not be the finished ones the robots remember."""
+    db = str(tmp_path / 'wms.db')
+    s = Store(db); tag = s.id_tag(); s.set_counter('seq', 5); s.close()
+    assert tag and Store(db).id_tag() == tag                               # kept across restarts
+    old = Store(str(tmp_path / 'old.db')); old.set_counter('seq', 5)
+    assert old.id_tag() == '' and Store().id_tag() == ''                   # running databases keep their numbering
