@@ -2101,6 +2101,7 @@ class SwarmAgent(Node):
         self.align_scan = None                           # each scan once
         got = measure(scan_points(m.ranges, m.angle_min, m.angle_increment, mount), self.rack)
         if got is None:
+            self.align_from = now + 1.0                  # the fit costs the agent tens of ms: not at every tick
             return
         self.align_seen = got['ahead']
         if abs(got['ahead']) <= self.align_tol:

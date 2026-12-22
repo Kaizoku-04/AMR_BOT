@@ -81,15 +81,16 @@ def measure(points, rack=None, search_m=0.35, reach=1.25, max_rms=0.02, min_rati
         return None                                         # needs both sides: offset, heading and width all hang on it
     fits = []
     for e in np.arange(-search_m, search_m + 1e-9, 0.05):
-        p, res, u, which = _fit((e, 0.0, 0.0, r.half_width), pts, r)
+        p, res, u, which = _fit((e, 0.0, 0.0, r.half_width), pts, r, n=8)
         cost = np.minimum(np.abs(res), 0.05).mean()
         fits.append((cost, p, res, u, which))
     fits.sort(key=lambda f: f[0])
-    cost, p, res, u, which = fits[0]
+    cost, p = fits[0][:2]
     # things standing flush with the posts can look like posts: another offset that fits almost as well means no answer
     # (60 random scans: clean racks 1.29 or more; every wrong answer 1.10 or less)
     if any(f[0] < min_ratio * cost for f in fits if abs(f[1][0] - p[0]) > 0.04):
         return None
+    p, res, u, which = _fit(p, pts, r)
     ok = np.abs(res) < 0.03
     # the offset along the aisle is seen only on the posts' flanks and edges: count the posts with points on them
     X = pts[:, 0] - p[0]
