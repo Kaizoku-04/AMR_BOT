@@ -42,12 +42,13 @@ from nav2_msgs.action import BackUp, ComputeRoute, DriveOnHeading, DockRobot, Fo
 from nav2_msgs.msg import SpeedLimit
 from nav2_msgs.srv import ClearEntireCostmap, DynamicEdges
 from nav_msgs.msg import Path
-from sensor_msgs.msg import BatteryState
+from sensor_msgs.msg import BatteryState, LaserScan
 from std_msgs.msg import UInt8
 from std_srvs.srv import Trigger
 from open_amr_msgs.msg import Bid, Claim, OperatorCommand, RobotState, StationState, Task, Transfer
 
 from . import auction as rules
+from .bin_align import Rack, measure, scan_points
 from .energy import (ChargeParams, ChargerPeer, DrainEstimator, bid_penalty_s, can_take, evictions, pick_charger,
                      task_need, waiting_for_charger)
 from .lane_graph import LaneGraph
@@ -157,7 +158,7 @@ class SwarmAgent(Node):
         self.strict_order = dp('bid_strict_order', True).value
         self.strict_wait = dp('strict_wait_s', 6.0).value
         self.station_dwell = dp('station_dwell_s', 8.0).value
-        self.bin_dwell = dp('bin_dwell_s', 4.0).value
+        self.bin_dwell = dp('bin_dwell_s', 6.0).value
         # arm bays: wait for the station's handshake (False: a fixed station_dwell_s, for runs without station agents)
         self.handshake = dp('station_handshake', True).value
         self.station_giveup = dp('station_giveup_s', 30.0).value   # empty robot: arm out of service this long -> give the task back
@@ -192,6 +193,17 @@ class SwarmAgent(Node):
         row_pct = dp('zone_row_pct', 0.0).value or dock_pct
         self.zones.update({'charging': row_pct, 'parking': row_pct})
         self.zone_lookahead = dp('zone_lookahead_m', 1.5).value
+        # bins: measure the offset to the bin on the rack's uprights (bin_align.py) and creep onto it before the transfer
+        self.bin_align = dp('bin_align', False).value
+        self.align_tol = dp('bin_align_tol_m', 0.015).value
+        self.align_speed = dp('bin_align_speed', 0.10).value
+        self.align_tries = dp('bin_align_tries', 3).value
+        self.align_timeout = dp('bin_align_timeout_s', 20.0).value
+        self.align_max = dp('bin_align_max_m', 0.35).value       # in total, and at most this far from what the map pose says
+        self.rack = Rack(pitch=dp('rack_pitch_m', 1.5).value, post=dp('rack_post_m', 0.10).value,
+                         proud=dp('rack_post_proud_m', 0.10).value, half_width=dp('rack_half_aisle_m', 0.9).value)
+        self.align_sub, self.scan_mount, self.align_scan = None, None, None
+        self.align_req, self.align_handle = Pending(), None
         # loaded motion profile (as payload-carrying AMRs limit speed and turning with a load on the top module): with a
         # carton on the deck at most loaded_pct of full speed, and turn_pct approaching a turn of > 30 deg (the lanes'
         # 0.4 m corner radius at 60 % = 0.6 m/s -> 0.9 m/s^2 lateral). Only with deck_sensor (physical cartons).
@@ -441,10 +453,23 @@ class SwarmAgent(Node):
     def on_task(self, m):
         if self.link_down:
             return
+        if m.task_id in self.done and not (self.task is not None and self.task.task_id == m.task_id):
+            return                                        # a late or repeated offer of a finished task
         cur = self.tasks.get(m.task_id)
         if cur is None or m.round >= cur.round:
             self.tasks[m.task_id] = m
         self.first_seen.setdefault(m.task_id, stamp_s(m.stamp))
+        skew = self.now() - stamp_s(m.stamp)              # bids close bid_window after the stamp, on my clock
+        if abs(skew) > self.bid_window:
+            self.get_logger().error(f'{self.rid}: the offer of {m.task_id} is stamped {skew:+.1f} s from my clock: the '
+                                    f'WMS and robot clocks differ (NTP?) or the network is slow; bids will be missed',
+                                    throttle_duration_sec=30.0)
+        # offered again well after the claim I know, and nobody I hear is on it: its RELEASE never reached me. (Not on
+        # the very next round: that offer can cross the CLAIM, before the winner's heartbeat shows the task.)
+        if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) + 1 and \
+                (self.task is None or self.task.task_id != m.task_id) and \
+                not any(s.task_id == m.task_id for s, _ in self.peers.values()):
+            del self.claims[m.task_id]
         # the WMS re-targets my box to another bin (its bin was cut off): drive there instead
         if self.task is not None and m.task_id == self.task.task_id and m.dest_id and m.dest_id != self.task.dest_id \
                 and self.loaded:
@@ -454,6 +479,10 @@ class SwarmAgent(Node):
             for leg in ([self.leg] if self.leg is not None else []) + self.legs:
                 if leg.drive_status == RobotState.TO_DROP and not leg.station:
                     leg.target = new
+            if self.phase == 'aligning':                 # at the old bin, nothing handed over yet
+                self.stop_align_move()
+                self.listen_scan(False)
+                self.phase = 'retry'
             if self.phase in ('driving', 'retry') and self.leg is not None and self.leg.target == new:
                 if self.phase == 'driving' and self.next_idx > 0:
                     self.replan('drop re-targeted')
@@ -463,7 +492,7 @@ class SwarmAgent(Node):
                     self.phase, self.retry_at = 'retry', self.now()
 
     def on_bid(self, m):
-        if self.link_down:
+        if self.link_down or m.task_id in self.done:
             return
         self.bids.setdefault((m.task_id, m.round), {})[m.robot_id] = m.cost
 
@@ -743,6 +772,8 @@ class SwarmAgent(Node):
             self.drive()
         elif self.phase == 'dwelling':
             self.dwell()
+        elif self.phase == 'aligning':
+            self.align()
         elif self.phase == 'retry' and self.now() >= self.retry_at:
             self.next_leg(first=True)
         elif self.phase == 'recovering':
@@ -1107,6 +1138,13 @@ class SwarmAgent(Node):
 
     def auction(self):
         now = self.now()
+        # finished or withdrawn tasks: only their ids stay (self.done), or this tick grows with every task of the shift
+        # (on_claim may have seen the end of a task before its offer: checked here, not there)
+        for tid in [k for k in self.tasks if k in self.done]:
+            t = self.tasks.pop(tid)
+            self.first_seen.pop(tid, None); self.bid_verdict.pop(tid, None)
+            for r in range(t.round + 1):
+                self.bids.pop((tid, r), None); self.my_bids.pop((tid, r), None); self.decided.discard((tid, r))
         # 1) decide every closed round (all agents run this with the same bids -> same winner)
         for t in list(self.tasks.values()):
             key = (t.task_id, t.round)
@@ -1202,6 +1240,8 @@ class SwarmAgent(Node):
         and the robot stood nose-in at the pedestal, where a forward-only path can't leave)."""
         gave_up = self.dock_state == 'gave_up'
         bay_goal = self.cancel_bay_goals()
+        self.stop_align_move()
+        self.listen_scan(False)
         self.task, self.legs, self.loaded, self.stuck_since = None, [], False, None
         self.noroute_since, self.noroute_parked = None, False
         self.cancel_recovery()
@@ -1995,6 +2035,7 @@ class SwarmAgent(Node):
         if self.follow_handle is not None:
             self.follow_handle.cancel_goal_async()
         self.follow_req.clear()              # a goal still waiting for its acceptance is cancelled when it arrives
+        self.stop_align_move()
         self.follow_handle, self.follow_end, self.follow_state = None, None, None
 
     def arrived(self):
@@ -2002,6 +2043,131 @@ class SwarmAgent(Node):
         self.exitbk_from = None
         self.reserved = [self.last_node]
         self.follow_handle, self.follow_end, self.follow_state = None, None, None
+        if self.bin_align and self.leg and self.leg.transfer in (Transfer.BIN_TO_ROBOT, Transfer.ROBOT_TO_BIN) and \
+                self.task is not None:
+            return self.start_align()
+        self.begin_dwell()
+
+    # ------------------------------------------------------------------ onto the bin (bin_align.py)
+    def start_align(self):
+        self.phase, self.status = 'aligning', RobotState.AT_STATION
+        self.align_t0, self.align_moves, self.align_scan, self.align_seen = self.now(), 0, None, None
+        self.align_tick, self.align_sum = self.now(), 0.0
+        self.align_from = self.now() + 0.3               # a standstill first, then only scans taken after this
+        self.listen_scan(True)
+
+    def listen_scan(self, on):
+        """The scan is subscribed to only while aligning: a safety scanner's 33 Hz x 1,350 points cost a Python node a core."""
+        if on and self.align_sub is None:
+            self.align_sub = self.create_subscription(LaserScan, 'scan', lambda m: setattr(self, 'align_scan', m), QoSProfile(
+                depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT))
+        elif not on and self.align_sub is not None:
+            self.destroy_subscription(self.align_sub)
+            self.align_sub, self.align_scan = None, None
+
+    def mount_of(self, frame):
+        if self.scan_mount is None:
+            try:
+                t = self.tf.lookup_transform('base_footprint', frame, Time()).transform
+            except tf2_ros.TransformException:
+                return None                              # not there yet: the next tick asks again
+            self.scan_mount = (t.translation.x, t.translation.y, 2.0 * math.atan2(t.rotation.z, t.rotation.w))
+        return self.scan_mount
+
+    def align(self):
+        """Every tick while aligning: measure standing still; creep the measured distance; measure again. Without a clear
+        view of the posts, or after the tries, the transfer goes ahead as it did before, and says so."""
+        now = self.now()
+        if self.paused():
+            self.stop_align_move()
+            self.align_from, self.align_t0, self.align_tick = now + 0.3, now, now
+            return
+        if now - self.align_tick > 1.0:                  # held up in between (localization lost): the clock starts again
+            self.align_from, self.align_t0 = now + 0.3, now
+        self.align_tick = now
+        if self.align_handle is not None or self.align_req.sent_at is not None:
+            if now > self.align_until:                   # acknowledgement or result lost: by now the move is over even if
+                self.stop_align_move()                   # the server did accept it, so measure where it stands
+                self.align_from = now + 0.3
+            return
+        if now - self.align_t0 > self.align_timeout:
+            return self.end_align('the posts were not seen' if self.align_seen is None else 'out of time')
+        m = self.align_scan
+        if m is None or now < self.align_from or stamp_s(m.header.stamp) < self.align_from:
+            return
+        mount = self.mount_of(m.header.frame_id)
+        if mount is None:
+            return
+        self.align_scan = None                           # each scan once
+        got = measure(scan_points(m.ranges, m.angle_min, m.angle_increment, mount), self.rack)
+        if got is None:
+            self.align_from = now + 1.0                  # the fit costs the agent tens of ms: not at every tick
+            return
+        self.align_seen = got['ahead']
+        if abs(got['ahead']) <= self.align_tol:
+            return self.end_align()
+        if self.align_moves >= self.align_tries:
+            return self.end_align(f'still off after {self.align_moves} moves')
+        believed = self.believed_ahead()
+        self.align_sum += got['ahead']
+        if abs(self.align_sum) > self.align_max or (believed is not None and
+                                                    abs(got['ahead'] - believed) > self.align_max):
+            return self.end_align(f'not believed (map pose says {believed}): not moving')
+        client, d = (self.drive_client, got['ahead']) if got['ahead'] > 0 else (self.backup_client, -got['ahead'])
+        if not client.server_is_ready():
+            return self.end_align('no behavior server')
+        g = (DriveOnHeading if got['ahead'] > 0 else BackUp).Goal(
+            speed=self.align_speed, time_allowance=Duration(sec=int(d / self.align_speed) + 5))
+        g.target.x = d
+        self.align_moves += 1
+        self.align_until = now + d / self.align_speed + 5.0
+        tok = self.align_req.send(wallclock.monotonic())
+        client.send_goal_async(g).add_done_callback(lambda f, tok=tok: self.on_align_handle(f, tok))
+
+    def believed_ahead(self):
+        """How far ahead the bin is by the map pose (m), None without one. Racks repeat: a fit alone can be a bin off."""
+        if self.pose is None:
+            return None
+        gx, gy = self.graph.pos[self.last_node]
+        x, y, yaw = self.pose
+        return round((gx - x) * math.cos(yaw) + (gy - y) * math.sin(yaw), 3)
+
+    def on_align_handle(self, f, tok):
+        h = f.result()
+        if not self.align_req.ack(tok) or self.phase != 'aligning':
+            if h.accepted:
+                h.cancel_goal_async()                    # abandoned: must not drive
+            return
+        if not h.accepted:
+            self.align_from = self.now() + 0.3
+            return
+        self.align_handle = h
+        h.get_result_async().add_done_callback(lambda r, h=h: self.on_align_done(h))
+
+    def on_align_done(self, h):
+        if h is self.align_handle:                       # done or blocked: either way the next measurement decides
+            self.align_handle = None
+            self.align_from = self.now() + 0.3
+
+    def stop_align_move(self):
+        if self.align_handle is not None:
+            self.align_handle.cancel_goal_async()
+        self.align_handle = None
+        self.align_req.clear()
+
+    def end_align(self, why=None):
+        self.stop_align_move()
+        self.listen_scan(False)
+        name = self.graph.name[self.last_node]
+        off = 'unknown' if self.align_seen is None else f'{1000 * self.align_seen:+.0f} mm'
+        text = f'{self.rid}: at {name}: offset to the bin {off} after {self.align_moves} move(s), {self.now() - self.align_t0:.1f} s'
+        if why:
+            self.get_logger().warn(f'{text}: {why}')
+        else:
+            self.get_logger().info(text)
+        self.begin_dwell()
+
+    def begin_dwell(self):
         if self.leg and self.leg.dwell_s > 0:
             self.phase, self.status = 'dwelling', RobotState.AT_STATION
             self.dwell_until = self.now() + self.leg.dwell_s

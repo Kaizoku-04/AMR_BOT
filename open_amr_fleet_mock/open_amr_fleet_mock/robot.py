@@ -46,7 +46,8 @@ class MockTiming:
     dock_s: float = 12.2              # arm bay: staging node -> docked and checked (Results: marker docking 12.2 s)
     undock_s: float = 7.5             # back 0.20 m + turn out of the bay (Results: bay exit 7.1-7.8 s alone)
     charger_dock_s: float = 8.0       # nose into a charger, contacts close
-    bin_dwell_s: float = 4.0          # agent.py bin_dwell_s
+    bin_dwell_s: float = 6.0          # agent.py bin_dwell_s
+    bin_align_s: float = 3.0          # measuring on the uprights and creeping ~0.15 m onto the bin (agent.py bin_align)
     station_dwell_s: float = 8.0      # agent.py station_dwell_s (energy estimate only; the handshake decides)
     nominal_speed: float = 0.5        # agent.py nominal_speed: bid = lane length / this
     bid_window_s: float = 1.5         # agent.py bid_window_s
@@ -463,7 +464,7 @@ class MockRobot:
         if leg.kind == 'station':
             self.phase, self.timer = 'docking', self.tm.dock_s
         elif leg.kind == 'bin':
-            self.phase, self.timer, self.status = 'dwell', self.tm.bin_dwell_s, RobotState.AT_STATION
+            self.phase, self.timer, self.status = 'dwell', self.tm.bin_align_s + self.tm.bin_dwell_s, RobotState.AT_STATION
             if leg.transfer == Transfer.BIN_TO_ROBOT:
                 self.loaded = True
             self.send('/swarm/transfers', Transfer(stamp=to_time(self.now), kind=leg.transfer,

@@ -223,6 +223,29 @@ class Orders:
             a.setdefault('requeue', []).append(dict(sku=m['sku'], box_id=m['box_id']))
             self.save_asn(a['id'])
 
+    def reinstated(self, wms, m):
+        """The withdrawn task was delivered after all: its line has a box assigned again (another task of the same line
+        gives way if that is one too many), its ASN box needs no second task."""
+        if m.get('order') and m['order'] in self.orders:
+            o = self.orders[m['order']]
+            lines = [l for l in o['lines'] if l['sku'] == m['sku']]
+            if not lines:
+                return
+            line = next((l for l in lines if l['qty'] > l['picked'] + l['assigned']), None)
+            if line is None:                              # the line was given to another task meanwhile
+                spare = next((t for t, x in wms.live() if x.get('order') == o['id'] and x['sku'] == m['sku'] and
+                              x['claimed'] is None and not x['stranded']), None)
+                if spare is None or not wms.withdraw(spare, f'{m["task_id"]} already delivered this box'):
+                    wms.event('wms', f'order {o["id"]}: one {m["sku"]} too many at the dock',
+                              f'{m["task_id"]} was withdrawn but delivered', o['id'], 'warn')
+                line = next((l for l in lines if l['qty'] > l['picked'] + l['assigned']), lines[0])
+            line['assigned'] += 1
+            self.save_order(o['id'])
+        elif m.get('asn') and m['asn'] in self.asns:
+            a = self.asns[m['asn']]
+            a['requeue'] = [b for b in a.get('requeue', []) if b['box_id'] != m['box_id']]
+            self.save_asn(a['id'])
+
     def done(self, wms, m):
         if m.get('order'):
             o = self.orders.get(m['order'])
