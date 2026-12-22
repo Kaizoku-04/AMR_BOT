@@ -69,6 +69,19 @@ def test_something_standing_in_the_aisle_does_not_shift_it():
     assert m is None or abs(m['ahead'] - 0.14) < 0.008
 
 
+def test_things_flush_with_the_posts_never_give_a_wrong_answer():
+    rng, answers = np.random.default_rng(7), 0
+    for k in range(30):
+        a, extra = rng.uniform(-0.05, 0.3), []
+        for s in (-1, 1):
+            x, w, y = rng.uniform(-0.7, 0.5), rng.uniform(0.1, 0.5), sorted((s * 0.9, s * 1.0))
+            extra.append((x, y[0], x + w, y[1]))
+        m = ba.measure(scan(a, seed=k, bx=boxes(extra=extra)))
+        answers += m is not None
+        assert m is None or abs(m['ahead'] - a) < 0.015, (a, m)
+    assert answers > 5
+
+
 def test_no_answer_where_there_is_no_rack():
     assert ba.measure(scan(0.1, bx=np.array([(-9, 0.9, 9, 1.5), (-9, -1.5, 9, -0.9)]))) is None     # plain walls
     assert ba.measure(scan(0.1, bx=np.array([(-9, 0.9, 9, 1.5)]))) is None                          # one side

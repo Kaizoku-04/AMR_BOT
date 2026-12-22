@@ -149,8 +149,9 @@ def test_lost_acknowledgement_measures_again_and_the_late_goal_is_cancelled(agen
     a.arrived()
     a.ahead, a.drive_client.answer = [see(0.1), see(0.1)], False
     tick(a)
-    a.align_req.sent_at -= 10.0
-    tick(a)
+    tick(a, 3.0)
+    assert len(a.drive_client.goals) == 1                    # it may be driving: not measured yet
+    tick(a, 4.0)
     tick(a)
     assert len(a.drive_client.goals) == 2
     first = a.drive_client
@@ -177,6 +178,38 @@ def test_pause_stops_the_creep(agent):
     a.paused_me = True
     tick(a)
     assert a.drive_client.handle.cancelled == 1 and a.phase == 'aligning'
+
+
+def test_a_fit_far_from_the_map_pose_is_not_followed(agent):
+    a = agent
+    a.pose = (0.3, 0.0, 0.0)                                # bin at 1.0: 0.7 m ahead by the map
+    a.arrived()
+    a.ahead = [see(0.2)]
+    tick(a)
+    assert a.phase == 'dwelling' and not a.drive_client.goals
+
+
+def test_the_moves_are_bounded_in_total(agent):
+    a = agent
+    a.arrived()
+    a.ahead = [see(0.2), see(0.2)]
+    tick(a)
+    a.drive_client.handle.done()
+    tick(a)
+    assert a.phase == 'dwelling' and len(a.drive_client.goals) == 1
+
+
+def test_retargeted_while_aligning_drives_to_the_new_bin(agent):
+    a = agent
+    a.task = Task(task_id='t1', bin_id='b', dest_id='n1')
+    a.loaded = True
+    a.leg = Leg(1, a.bin_dwell, RobotState.TO_DROP, transfer=Transfer.ROBOT_TO_BIN)
+    a.arrived()
+    a.ahead = [see(0.2)]
+    tick(a)
+    h = a.drive_client.handle
+    a.on_task(Task(task_id='t1', bin_id='c', dest_id='n2', round=0))
+    assert h.cancelled == 1 and a.phase == 'retry' and a.legs[0].target == 2 and not a.sent
 
 
 def test_off_by_default_and_not_at_a_station(agent):

@@ -199,6 +199,7 @@ class SwarmAgent(Node):
         self.align_speed = dp('bin_align_speed', 0.10).value
         self.align_tries = dp('bin_align_tries', 3).value
         self.align_timeout = dp('bin_align_timeout_s', 20.0).value
+        self.align_max = dp('bin_align_max_m', 0.35).value       # in total, and at most this far from what the map pose says
         self.rack = Rack(pitch=dp('rack_pitch_m', 1.5).value, post=dp('rack_post_m', 0.10).value,
                          proud=dp('rack_post_proud_m', 0.10).value, half_width=dp('rack_half_aisle_m', 0.9).value)
         self.align_sub, self.scan_mount, self.align_scan = None, None, None
@@ -478,6 +479,10 @@ class SwarmAgent(Node):
             for leg in ([self.leg] if self.leg is not None else []) + self.legs:
                 if leg.drive_status == RobotState.TO_DROP and not leg.station:
                     leg.target = new
+            if self.phase == 'aligning':                 # at the old bin, nothing handed over yet
+                self.stop_align_move()
+                self.listen_scan(False)
+                self.phase = 'retry'
             if self.phase in ('driving', 'retry') and self.leg is not None and self.leg.target == new:
                 if self.phase == 'driving' and self.next_idx > 0:
                     self.replan('drop re-targeted')
@@ -2047,7 +2052,7 @@ class SwarmAgent(Node):
     def start_align(self):
         self.phase, self.status = 'aligning', RobotState.AT_STATION
         self.align_t0, self.align_moves, self.align_scan, self.align_seen = self.now(), 0, None, None
-        self.align_tick = self.now()
+        self.align_tick, self.align_sum = self.now(), 0.0
         self.align_from = self.now() + 0.3               # a standstill first, then only scans taken after this
         self.listen_scan(True)
 
@@ -2081,8 +2086,8 @@ class SwarmAgent(Node):
             self.align_from, self.align_t0 = now + 0.3, now
         self.align_tick = now
         if self.align_handle is not None or self.align_req.sent_at is not None:
-            if self.align_req.overdue(wallclock.monotonic(), self.ack_timeout) or now > self.align_until:
-                self.stop_align_move()                   # acknowledgement or result lost: measure where it stands now
+            if now > self.align_until:                   # acknowledgement or result lost: by now the move is over even if
+                self.stop_align_move()                   # the server did accept it, so measure where it stands
                 self.align_from = now + 0.3
             return
         if now - self.align_t0 > self.align_timeout:
@@ -2102,6 +2107,11 @@ class SwarmAgent(Node):
             return self.end_align()
         if self.align_moves >= self.align_tries:
             return self.end_align(f'still off after {self.align_moves} moves')
+        believed = self.believed_ahead()
+        self.align_sum += got['ahead']
+        if abs(self.align_sum) > self.align_max or (believed is not None and
+                                                    abs(got['ahead'] - believed) > self.align_max):
+            return self.end_align(f'not believed (map pose says {believed}): not moving')
         client, d = (self.drive_client, got['ahead']) if got['ahead'] > 0 else (self.backup_client, -got['ahead'])
         if not client.server_is_ready():
             return self.end_align('no behavior server')
@@ -2112,6 +2122,14 @@ class SwarmAgent(Node):
         self.align_until = now + d / self.align_speed + 5.0
         tok = self.align_req.send(wallclock.monotonic())
         client.send_goal_async(g).add_done_callback(lambda f, tok=tok: self.on_align_handle(f, tok))
+
+    def believed_ahead(self):
+        """How far ahead the bin is by the map pose (m), None without one. Racks repeat: a fit alone can be a bin off."""
+        if self.pose is None:
+            return None
+        gx, gy = self.graph.pos[self.last_node]
+        x, y, yaw = self.pose
+        return round((gx - x) * math.cos(yaw) + (gy - y) * math.sin(yaw), 3)
 
     def on_align_handle(self, f, tok):
         h = f.result()

@@ -69,7 +69,7 @@ def _fit(p, pts, r, n=12, scale=0.02):
     return p, res, u, which
 
 
-def measure(points, rack=None, search_m=0.35, reach=1.25, max_rms=0.02):
+def measure(points, rack=None, search_m=0.35, reach=1.25, max_rms=0.02, min_ratio=1.15):
     """points: (N, 2) scan points in the robot's base frame, robot heading along the aisle. Returns dict(ahead = metres the
     bin's centre lies in front of the robot (negative: behind), left, yaw, half_width, rms, posts) or None."""
     r = rack or Rack()
@@ -79,13 +79,17 @@ def measure(points, rack=None, search_m=0.35, reach=1.25, max_rms=0.02):
     pts = pts[keep]
     if len(pts) < 60 or (pts[:, 1] > 0).sum() < 20 or (pts[:, 1] < 0).sum() < 20:
         return None                                         # needs both sides: offset, heading and width all hang on it
-    best = None
+    fits = []
     for e in np.arange(-search_m, search_m + 1e-9, 0.05):
         p, res, u, which = _fit((e, 0.0, 0.0, r.half_width), pts, r)
         cost = np.minimum(np.abs(res), 0.05).mean()
-        if best is None or cost < best[0]:
-            best = (cost, p, res, u, which)
-    _, p, res, u, which = best
+        fits.append((cost, p, res, u, which))
+    fits.sort(key=lambda f: f[0])
+    cost, p, res, u, which = fits[0]
+    # things standing flush with the posts can look like posts: another offset that fits almost as well means no answer
+    # (60 random scans: clean racks 1.29 or more; every wrong answer 1.10 or less)
+    if any(f[0] < min_ratio * cost for f in fits if abs(f[1][0] - p[0]) > 0.04):
+        return None
     ok = np.abs(res) < 0.03
     # the offset along the aisle is seen only on the posts' flanks and edges: count the posts with points on them
     X = pts[:, 0] - p[0]
