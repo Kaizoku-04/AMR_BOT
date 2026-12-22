@@ -186,7 +186,11 @@ class SwarmAgent(Node):
         # people/racks are close (aisles) and where precision matters (docks, queues, chargers)
         dock_pct = dp('zone_dock_pct', 35.0).value
         self.zones = {'street': dp('zone_street_pct', 100.0).value, 'aisle': dp('zone_aisle_pct', 50.0).value,
-                      'dock': dock_pct, 'charging': dock_pct, 'charger': dock_pct, 'parking': dock_pct, 'park': dock_pct}
+                      'dock': dock_pct, 'charger': dock_pct, 'park': dock_pct}
+        # the lanes along the charger and parking rows (not the last metre into a charger or a spot): the whole fleet
+        # files through them at a shift's start; 0 = as the docks
+        row_pct = dp('zone_row_pct', 0.0).value or dock_pct
+        self.zones.update({'charging': row_pct, 'parking': row_pct})
         self.zone_lookahead = dp('zone_lookahead_m', 1.5).value
         # loaded motion profile (as payload-carrying AMRs limit speed and turning with a load on the top module): with a
         # carton on the deck at most loaded_pct of full speed, and turn_pct approaching a turn of > 30 deg (the lanes'
