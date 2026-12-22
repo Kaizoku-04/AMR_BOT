@@ -435,10 +435,18 @@ class SwarmAgent(Node):
     def on_task(self, m):
         if self.link_down:
             return
+        if m.task_id in self.done and not (self.task is not None and self.task.task_id == m.task_id):
+            return                                        # a late or repeated offer of a finished task
         cur = self.tasks.get(m.task_id)
         if cur is None or m.round >= cur.round:
             self.tasks[m.task_id] = m
         self.first_seen.setdefault(m.task_id, stamp_s(m.stamp))
+        # offered again well after the claim I know, and nobody I hear is on it: its RELEASE never reached me. (Not on
+        # the very next round: that offer can cross the CLAIM, before the winner's heartbeat shows the task.)
+        if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) + 1 and \
+                (self.task is None or self.task.task_id != m.task_id) and \
+                not any(s.task_id == m.task_id for s, _ in self.peers.values()):
+            del self.claims[m.task_id]
         # the WMS re-targets my box to another bin (its bin was cut off): drive there instead
         if self.task is not None and m.task_id == self.task.task_id and m.dest_id and m.dest_id != self.task.dest_id \
                 and self.loaded:
@@ -457,7 +465,7 @@ class SwarmAgent(Node):
                     self.phase, self.retry_at = 'retry', self.now()
 
     def on_bid(self, m):
-        if self.link_down:
+        if self.link_down or m.task_id in self.done:
             return
         self.bids.setdefault((m.task_id, m.round), {})[m.robot_id] = m.cost
 
@@ -1084,6 +1092,13 @@ class SwarmAgent(Node):
 
     def auction(self):
         now = self.now()
+        # finished or withdrawn tasks: only their ids stay (self.done), or this tick grows with every task of the shift
+        # (on_claim may have seen the end of a task before its offer: checked here, not there)
+        for tid in [k for k in self.tasks if k in self.done]:
+            t = self.tasks.pop(tid)
+            self.first_seen.pop(tid, None); self.bid_verdict.pop(tid, None)
+            for r in range(t.round + 1):
+                self.bids.pop((tid, r), None); self.my_bids.pop((tid, r), None); self.decided.discard((tid, r))
         # 1) decide every closed round (all agents run this with the same bids -> same winner)
         for t in list(self.tasks.values()):
             key = (t.task_id, t.round)

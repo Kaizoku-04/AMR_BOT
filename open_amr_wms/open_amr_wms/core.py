@@ -29,7 +29,7 @@ import random
 from builtin_interfaces.msg import Time
 from open_amr_msgs.msg import Claim, Inventory, OperatorCommand, RobotState, StationState, Task, Transfer
 
-from open_amr_swarm.liveness import LivenessParams, ghost_hold
+from open_amr_swarm.liveness import LivenessParams, ghost_hold, outranks
 
 from .store import Store
 
@@ -75,11 +75,14 @@ class Generated:
     def withdrawn(self, wms, m):
         """A task was withdrawn unclaimed (orders: the line / ASN box is open again)."""
 
+    def reinstated(self, wms, m):
+        """A withdrawn task was delivered after all (its CLAIM was lost): undo withdrawn(), done() follows."""
+
 
 class Wms:
     def __init__(self, nodes, graph=None, publish=None, now=None, log=None, store=None, mode='mission', open_tasks=8,
                  reoffer_s=4.0, peer_timeout_s=3.0, station_timeout_s=3.0, reconcile_s=3.0, station_wait_s=5.0,
-                 resume_grace_s=3.0, seed=7, initial_fill=0.5, source=None):
+                 resume_grace_s=3.0, lost_end_s=10.0, seed=7, initial_fill=0.5, source=None):
         self.mode, self.graph = mode, graph
         self.publish = publish or (lambda topic, msg: None)
         self.now = now or (lambda: 0.0)
@@ -95,6 +98,8 @@ class Wms:
         self.dock_bays = {v['id']: n for n, v in nodes.items() if v['kind'] == 'bay'}
         self.node_id = {n: v['id'] for n, v in nodes.items()}
         self.robots, self.robot_rx, self.released, self.mismatch = {}, {}, {}, {}
+        self.lost_end_s, self.unshown = lost_end_s, {}    # task_id -> since when its robot reports without it
+        self.shown_empty = {}                    # task_id -> when its robot last reported it with an empty deck
         self.stations, self.stale_stations = {}, set()
         self.t0, self.cancelled = None, 0
         self.shares, self.dock = {}, {}
@@ -351,6 +356,7 @@ class Wms:
         self.resume_check()
         if not self.settled:
             return                                    # restarted: wait for the heartbeats first (module doc)
+        self.check_lost_ends()
         self.source.tick(self)
         open_ = self.open_ids()
         while len(open_) < self.open_target:
@@ -404,11 +410,20 @@ class Wms:
         if c.resource_type != Claim.TASK or m is None:
             return
         tid = c.resource_id
-        if c.action == Claim.CLAIM and m['claimed'] is None and m['done'] is None:
-            m['claimed'], m['robot'] = self.now(), c.robot_id
+        if c.action == Claim.CLAIM and m['done'] is None and m['claimed'] is None:
+            m['claimed'], m['robot'], m['claim_round'] = self.now(), c.robot_id, c.round
             self.resuming.discard(tid)
             self.save(tid)
-        elif c.action == Claim.RELEASE and m['done'] is None and m['robot'] == c.robot_id:
+        elif c.action == Claim.CLAIM and m['done'] is None and c.robot_id != m['robot'] and not m['on_robot'] and \
+                not m['stranded'] and outranks((False, c.round, c.robot_id),
+                                               (False, m.get('claim_round', 0), m['robot'])):
+            # two winners of one auction (lost bids): the robots settle it with this same rule and the loser drops the
+            # task without a message, so the claim that arrived first must not decide here
+            old, m['robot'], m['claim_round'] = m['robot'], c.robot_id, c.round
+            self.save(tid)
+            self.event('wms', f'{c.robot_id} holds {tid}', f'{old} claimed it too and is outranked', tid)
+        elif c.action == Claim.RELEASE and m['done'] is None and m['robot'] == c.robot_id and \
+                c.round >= m.get('claim_round', 0):             # (a late RELEASE of an earlier round is not this claim)
             by_peer = bool(c.by) and c.by != c.robot_id
             if m['on_robot']:
                 self.strand(tid, f'{c.robot_id} lost with the box on its deck (released by {c.by or c.robot_id}); '
@@ -425,8 +440,7 @@ class Wms:
                 self.event(c.robot_id, f'{tid}: stranded box delivered after all', ref=tid)
                 m['stranded'] = False
             if m['cancelled']:
-                m['cancelled'] = False
-                self.cancelled -= 1
+                self.reinstate(tid, m)
             m['done'] = self.now()
             m['robot'] = m['robot'] or c.robot_id
             if m['claimed'] is None:
@@ -440,6 +454,23 @@ class Wms:
                 self.publish_inventory()
             self.save(tid)
             self.on_done(tid, m)
+
+    def reinstate(self, tid, m):
+        """A withdrawn task was delivered: its robot's CLAIM and heartbeats never arrived. The box has moved, so
+        whatever was promised again since (its bin, its order line or ASN box) gives way."""
+        m['cancelled'] = False
+        self.cancelled -= 1
+        self.event('wms', f'{tid} was delivered although withdrawn', 'its claim was lost', tid, 'warn')
+        for k, o in self.live():
+            same_bin = bool(m['bin']) and o['bin'] == m['bin']
+            same_box = bool(m.get('box_id')) and o.get('box_id') == m.get('box_id')
+            if k == tid or not (same_bin or same_box):
+                continue
+            if not self.withdraw(k, f'its {"bin" if same_bin else "box"} was used by {tid}'):
+                self.event('wms', f'ALARM {k}: {o["robot"] or "a robot"} works on the same '
+                                  f'{"bin " + m["bin"] if same_bin else "box " + m["box_id"]} as {tid}',
+                           'stop it and check the bin', k, 'error')
+        self.source.reinstated(self, m)
 
     def on_done(self, tid, m):
         self.source.done(self, m)
@@ -459,13 +490,52 @@ class Wms:
             self.event(who, f'{tid} resolved as delivered', why, tid, 'warn')
             self.on_claim(_C(resource_type=_C.TASK, resource_id=tid, robot_id=m['robot'], action=_C.DONE))
         elif outcome == 'reoffer':
-            m['claimed'], m['robot'], m['on_robot'], m['at_arm'] = None, '', False, False
-            m['releases'] += 1
-            m['last_offer'] = -math.inf
-            self.save(tid)
+            old, m['on_robot'], m['at_arm'] = m['robot'], False, False
+            self.reopen(tid, m, old)
             self.event(who, f'{tid} resolved: offered again', why, tid, 'warn')
         else:
             raise ValueError("outcome must be 'done' or 'reoffer'")
+
+    def reopen(self, tid, m, robot):
+        """Offer a claimed task again. The robots leave a task alone while they know a claim on it, so the RELEASE is
+        announced on `robot`'s behalf."""
+        rnd = m.get('claim_round', m['round'])
+        m['claimed'], m['robot'], m['claim_round'] = None, '', 0
+        m['releases'] += 1
+        m['last_offer'] = -math.inf
+        self.save(tid)
+        if robot:
+            self.publish('/swarm/claims', Claim(stamp=to_time(self.now()), resource_type=Claim.TASK, resource_id=tid,
+                                                robot_id=robot, action=Claim.RELEASE, round=rnd, by='wms'))
+
+    def check_lost_ends(self):
+        """A claimed task whose robot is heard but has reported without it for lost_end_s: its DONE or RELEASE (each
+        sent once) was lost, or its agent restarted. Offer it again only if the robot was heard with an empty deck right
+        up to the moment it dropped the task; otherwise it may have picked the box up, even delivered it, and a person
+        checks (as after a WMS restart)."""
+        t, shown = self.now(), {s.task_id for r, s in self.robots.items() if s.task_id and not self.silent(r)}
+        for tid, m in self.live():
+            rid = m['robot']
+            if m['claimed'] is None or m['stranded'] or rid not in self.robots or self.silent(rid) or \
+                    self.robots[rid].task_id == tid:
+                self.unshown.pop(tid, None)
+                if rid in self.robots and not self.silent(rid) and self.robots[rid].task_id == tid:
+                    if self.robots[rid].loaded:
+                        m['on_robot'] = True              # (its pickup Transfer may be lost)
+                    else:
+                        self.shown_empty[tid] = t
+                continue
+            if tid in shown or t - max(self.unshown.setdefault(tid, t), m['claimed']) < self.lost_end_s:
+                continue                                  # (another robot shows it: reconcile() settles that)
+            gap = self.unshown.pop(tid) - max(self.shown_empty.pop(tid, 0.0), m['claimed'])
+            if m['on_robot'] or gap > self.peer_timeout:
+                m['verify'] = True
+                self.strand(tid, f'VERIFY: {rid} no longer shows the task but no DONE arrived; it was delivered or lost '
+                                 f'(check {m["bin"] or m["dest"]}; resolve as done or re-offer)')
+            else:
+                self.reopen(tid, m, rid)
+                self.event('wms', f'{rid} gave {tid} back', 'its release was lost; learned from its heartbeat', tid,
+                           'warn')
 
     def withdraw(self, tid, why, who='wms'):
         """Withdraw an unclaimed open task (Claim.CANCEL, by='wms'): its bin is free again."""
@@ -529,7 +599,7 @@ class Wms:
         key = (s.robot_id, s.task_id)
         if m is not None and m['claimed'] is None and m['done'] is None and not m['cancelled'] and \
                 (s.task_round == m['round'] or s.task_id in self.resuming or s.task_id in self.restored):
-            m['claimed'], m['robot'] = self.now(), s.robot_id
+            m['claimed'], m['robot'], m['claim_round'] = self.now(), s.robot_id, s.task_round
             self.resuming.discard(s.task_id)
             self.save(s.task_id)
             self.event('wms', f'{s.robot_id} holds {s.task_id}', 'claim event lost; learned from its heartbeat',
@@ -541,6 +611,15 @@ class Wms:
         t = self.now()
         first = self.mismatch.setdefault(key, t)
         if t - first < self.reconcile_s:
+            return
+        holder = self.robots.get(m['robot'])
+        if m['claimed'] is not None and m['done'] is None and not m['on_robot'] and \
+                s.task_round >= m.get('claim_round', 0) and \
+                holder is not None and not self.silent(m['robot']) and holder.task_id != s.task_id:
+            old, m['robot'], m['claim_round'] = m['robot'], s.robot_id, s.task_round
+            self.mismatch.pop(key)
+            self.save(s.task_id)
+            self.event('wms', f'{s.robot_id} holds {s.task_id}', f'{old} claimed it too but dropped it', s.task_id)
             return
         self.mismatch[key] = t
         gone = m['cancelled'] or m['done'] is not None
