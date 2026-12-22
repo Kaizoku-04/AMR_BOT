@@ -117,7 +117,7 @@ class Wms:
                     sku, box = self.stock.next_box() if full else ('', '')
                     self.bins[b] = dict(full=full, sku=sku, box_id=box)
                     self.store.put_bin(b, full, sku, box)
-        self.seq = self.store.counter('seq')
+        self.seq, self.id_tag = self.store.counter('seq'), self.store.id_tag()
         self.meta = {}
         self.open = set()                         # ids of tasks not done / withdrawn (kept by save(); stress 2026-11-05)
         self.resuming = set()
@@ -179,7 +179,7 @@ class Wms:
     # ------------------------------------------------------------------ offering (mission_generator.new_task/pool)
     def new_task(self, inbound=None):
         self.seq += 1
-        tid = f't{self.seq:04d}'
+        tid = f't{self.seq:04d}{self.id_tag}'
         if self.mode == 'goto_random':
             kind, binid, typ, origin, dest = 'goto', None, Task.GOTO, self.rng.choice(self.bays), ''
             info = dict(mission_id=f'm{self.seq:04d}', priority=1, sku='', box_id='')

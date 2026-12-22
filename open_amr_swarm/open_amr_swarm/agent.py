@@ -317,6 +317,8 @@ class SwarmAgent(Node):
         self.status, self.battery = RobotState.IDLE, 1.0
         self.bms = False                 # a BMS reports: energy rules active (without one the battery reads 1.0)
         self.charging, self.must_charge, self.charger = False, False, None
+        self.battery_rx = None           # when the last valid charge level came in (check_battery)
+        self.battery_timeout = dp('battery_timeout_s', 10.0).value
         self.no_charger_logged, self.dock_check_at, self.redocks = False, None, 0
         self.task, self.legs, self.leg = None, [], None
         self.loaded = False              # a box is on the deck (pickup started .. drop done)
@@ -441,6 +443,11 @@ class SwarmAgent(Node):
         if cur is None or m.round >= cur.round:
             self.tasks[m.task_id] = m
         self.first_seen.setdefault(m.task_id, stamp_s(m.stamp))
+        skew = self.now() - stamp_s(m.stamp)              # bids close bid_window after the stamp, on my clock
+        if abs(skew) > self.bid_window:
+            self.get_logger().error(f'{self.rid}: the offer of {m.task_id} is stamped {skew:+.1f} s from my clock: the '
+                                    f'WMS and robot clocks differ (NTP?) or the network is slow; bids will be missed',
+                                    throttle_duration_sec=30.0)
         # offered again well after the claim I know, and nobody I hear is on it: its RELEASE never reached me. (Not on
         # the very next round: that offer can cross the CLAIM, before the winner's heartbeat shows the task.)
         if m.task_id in self.claims and m.round > self.claim_round.get(m.task_id, 0) + 1 and \
@@ -600,7 +607,15 @@ class SwarmAgent(Node):
         return st is None or st.state == StationState.FAULT
 
     def on_battery(self, m):
-        self.bms, self.battery = True, float(m.percentage)
+        soc = float(m.percentage)
+        if not 0.0 <= soc <= 1.0:        # NaN = not measured (sensor_msgs/BatteryState); compared with NaN no rule fires
+            if self.battery_rx is None:
+                self.battery_rx = self.now()        # a BMS is there: check_battery's time-out runs from here
+            self.bms = True
+            self.get_logger().warn(f'{self.rid}: battery reports no charge level ({m.percentage})',
+                                   throttle_duration_sec=30.0)
+            return
+        self.bms, self.battery, self.battery_rx = True, soc, self.now()
         self.charging = m.power_supply_status in (BatteryState.POWER_SUPPLY_STATUS_CHARGING,
                                                   BatteryState.POWER_SUPPLY_STATUS_FULL)
         self.drain.update(self.now(), self.battery, working=self.task is not None and not self.charging)
@@ -611,6 +626,14 @@ class SwarmAgent(Node):
         elif self.must_charge and self.battery >= self.cp.resume:
             self.must_charge = False
             self.get_logger().info(f'{self.rid}: battery {100 * self.battery:.0f} %: back to work')
+
+    def check_battery(self):
+        """A BMS that stops reporting a charge level: the last one says less every minute, so no new work and to a charger
+        (the first valid level at or above the resume threshold puts the robot back to work)."""
+        if self.bms and not self.must_charge and self.now() - self.battery_rx > self.battery_timeout:
+            self.must_charge = True
+            self.get_logger().error(f'{self.rid}: no valid battery level for {self.battery_timeout:.0f} s '
+                                    f'(last {100 * self.battery:.0f} %): no new work, going to a charger')
 
     def check_peers(self):
         """Roster check. False while still waiting for the first contact with every peer (max sync_timeout_s)."""
@@ -715,6 +738,7 @@ class SwarmAgent(Node):
             self.publish_state()
             return
         self.check_quorum()
+        self.check_battery()
         self.check_requests()
         if self.has_quorum:                # isolated: no new work, no re-auctions, no energy moves (liveness rule 2)
             self.auction()
